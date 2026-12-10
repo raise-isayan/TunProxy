@@ -31,7 +31,7 @@ void clear() {
 
 void *handle_events(void *a) {
     struct arguments *args = (struct arguments *) a;
-    log_android(ANDROID_LOG_WARN, "Start events tun=%d thread %x", args->tun, thread_id);
+    log_android(ANDROID_LOG_WARN, "Start events tun=%d thread %lx", args->tun, (unsigned long) thread_id);
 
     // Attach to Java
     JNIEnv *env;
@@ -91,7 +91,7 @@ void *handle_events(void *a) {
     // Loop
     long long last_check = 0;
     while (!stopping) {
-        log_android(ANDROID_LOG_DEBUG, "Loop thread %x", thread_id);
+        log_android(ANDROID_LOG_DEBUG, "Loop thread %lx", (unsigned long) thread_id);
 
         int recheck = 0;
         int timeout = EPOLL_TIMEOUT;
@@ -197,12 +197,12 @@ void *handle_events(void *a) {
         if (ready < 0) {
             if (errno == EINTR) {
                 log_android(ANDROID_LOG_DEBUG,
-                            "epoll interrupted tun %d thread %x", args->tun, thread_id);
+                            "epoll interrupted tun %d thread %lx", args->tun, (unsigned long) thread_id);
                 continue;
             } else {
                 log_android(ANDROID_LOG_ERROR,
-                            "epoll tun %d thread %x error %d: %s",
-                            args->tun, thread_id, errno, strerror(errno));
+                            "epoll tun %d thread %lx error %d: %s",
+                            args->tun, (unsigned long) thread_id, errno, strerror(errno));
                 break;
             }
         }
@@ -301,7 +301,7 @@ void *handle_events(void *a) {
         log_android(ANDROID_LOG_ERROR, "DetachCurrentThread failed");
     }
 
-    log_android(ANDROID_LOG_WARN, "Stopped events tun=%d thread %x", args->tun, thread_id);
+    log_android(ANDROID_LOG_WARN, "Stopped events tun=%d thread %lx", args->tun, (unsigned long) thread_id);
 
     // Cleanup
     free(args);

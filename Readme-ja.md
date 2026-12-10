@@ -188,6 +188,9 @@ SSLを復号化するには、ローカルプロキシツールのRoot証明書�
 ## 動作環境 
 
 * Android 6.0 (API Level 23) 以降
+* ネイティブライブラリ対応ABI: armeabi-v7a, arm64-v8a, x86, x86_64
+  * Android Emulator (x86 / x86_64 / arm64 システムイメージ、16KBページサイズのイメージを含む) でも動作します
+  * エミュレータからホストPC上のProxy (Burp Suite等) に接続する場合は、Proxyホストに `10.0.2.2` を指定してください
 
 ### ビルド
 

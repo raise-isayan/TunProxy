@@ -186,6 +186,9 @@ Please refer to the following web site as a solution
 ## Operating environment
 
 * Android 6.0 (API Level 23) or later
+* Native library ABIs: armeabi-v7a, arm64-v8a, x86, x86_64
+  * Also works on Android Emulator (x86 / x86_64 / arm64 system images, including 16KB page size images)
+  * On the emulator, use `10.0.2.2` as the proxy host to reach a proxy (e.g. Burp Suite) listening on the host PC
 
 ### Build
 

@@ -98,7 +98,7 @@ Java_tun_proxy_service_Tun2HttpVpnService_jni_1start(
     }
 
     if (thread_id && pthread_kill(thread_id, 0) == 0) {
-        log_android(ANDROID_LOG_ERROR, "Already running thread %x", thread_id);
+        log_android(ANDROID_LOG_ERROR, "Already running thread %lx", (unsigned long) thread_id);
     } else {
         jint rs = (*env)->GetJavaVM(env, &jvm);
         if (rs != JNI_OK) {
@@ -124,7 +124,7 @@ Java_tun_proxy_service_Tun2HttpVpnService_jni_1start(
         // Start native thread
         int err = pthread_create(&thread_id, NULL, handle_events, (void *) args);
         if (err == 0) {
-            log_android(ANDROID_LOG_WARN, "Started thread %x", thread_id);
+            log_android(ANDROID_LOG_WARN, "Started thread %lx", (unsigned long) thread_id);
         } else {
             log_android(ANDROID_LOG_ERROR, "pthread_create error %d: %s", err, strerror(err));
         }
@@ -141,13 +141,13 @@ JNIEXPORT void JNICALL
 Java_tun_proxy_service_Tun2HttpVpnService_jni_1stop(
         JNIEnv *env, jobject instance, jint tun) {
     pthread_t t = thread_id;
-    log_android(ANDROID_LOG_WARN, "Stop tun %d  thread %x", tun, t);
+    log_android(ANDROID_LOG_WARN, "Stop tun %d  thread %lx", tun, (unsigned long) t);
     if (t && pthread_kill(t, 0) == 0) {
-        log_android(ANDROID_LOG_WARN, "Write pipe thread %x", t);
+        log_android(ANDROID_LOG_WARN, "Write pipe thread %lx", (unsigned long) t);
         if (write(pipefds[1], "x", 1) < 0) {
             log_android(ANDROID_LOG_WARN, "Write pipe error %d: %s", errno, strerror(errno));
         } else {
-            log_android(ANDROID_LOG_WARN, "Join thread %x", t);
+            log_android(ANDROID_LOG_WARN, "Join thread %lx", (unsigned long) t);
             int err = pthread_join(t, NULL);
             if (err != 0) {
                 log_android(ANDROID_LOG_WARN, "pthread_join error %d: %s", err, strerror(err));
@@ -156,9 +156,9 @@ Java_tun_proxy_service_Tun2HttpVpnService_jni_1stop(
 
         clear();
 
-        log_android(ANDROID_LOG_WARN, "Stopped thread %x", t);
+        log_android(ANDROID_LOG_WARN, "Stopped thread %lx", (unsigned long) t);
     } else {
-        log_android(ANDROID_LOG_WARN, "Not running thread %x", t);
+        log_android(ANDROID_LOG_WARN, "Not running thread %lx", (unsigned long) t);
     }
 }
 
