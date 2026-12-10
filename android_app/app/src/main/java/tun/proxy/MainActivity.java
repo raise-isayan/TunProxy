@@ -54,6 +54,7 @@ public class MainActivity extends AppCompatActivity {
     EditText passwordEditText;
     Spinner profileSpinner;
     private List<ProfileItem> profileList;
+    private int lastProfilePosition = 0;
     private ArrayAdapter<ProfileItem> profileAdapter;
     private final ActivityResultLauncher<Intent> vpnRequestLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
@@ -163,6 +164,12 @@ public class MainActivity extends AppCompatActivity {
         profileSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                // The spinner fires once on layout for the initial "Manual" selection.
+                // Only apply when the selection actually changed, so the saved host:port is kept.
+                if (position == lastProfilePosition) {
+                    return;
+                }
+                lastProfilePosition = position;
                 hostPortEditText.setError(null);
                 usernameEditText.setError(null);
                 if (position == 0) { // "Manual"
