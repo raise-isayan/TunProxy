@@ -47,7 +47,8 @@
             android:layout_height="wrap_content"
             android:autofillHints=""
             android:hint="@string/host_hint"
-            android:inputType="text"
+            android:imeOptions="flagForceAscii"
+            android:inputType="textUri"
             android:maxLines="1"
             android:maxLength="250"
             android:singleLine="true" />

@@ -24,7 +24,8 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:hint="@string/profile_host_port"
-        android:inputType="text" />
+        android:imeOptions="flagForceAscii"
+        android:inputType="textUri" />
 
     <Spinner
         android:id="@+id/spinner_type"
