@@ -2,6 +2,25 @@
 
 #include "tun2http.h"
 
+// Get the DHCP message type (option 53), 0 if not found
+static uint8_t get_dhcp_message_type(const uint8_t *options, size_t len) {
+    size_t idx = 0;
+    while (idx < len && options[idx] != DHCP_OPTION_END) {
+        if (options[idx] == DHCP_OPTION_PAD) {
+            idx++;
+            continue;
+        }
+        if (idx + 1 >= len || idx + 2 + options[idx + 1] > len) {
+            break; // truncated
+        }
+        if (options[idx] == DHCP_OPTION_MESSAGE_TYPE && options[idx + 1] == 1) {
+            return options[idx + 2];
+        }
+        idx += 2 + options[idx + 1];
+    }
+    return 0;
+}
+
 int check_dhcp(const struct arguments *args, const struct udp_session *u,
                const uint8_t *data, const size_t datalen) {
 
@@ -9,6 +28,11 @@ int check_dhcp(const struct arguments *args, const struct udp_session *u,
     // Android routing of DHCP is erroneous
 
     log_android(ANDROID_LOG_WARN, "DHCP check");
+
+    if (u->version != 4) {
+        log_android(ANDROID_LOG_WARN, "DHCP unsupported IP version %d", u->version);
+        return -1;
+    }
 
     if (datalen < sizeof(struct dhcp_packet)) {
         log_android(ANDROID_LOG_WARN, "DHCP packet size %d", datalen);
@@ -36,10 +60,20 @@ int check_dhcp(const struct arguments *args, const struct udp_session *u,
     // Ack: source: 10.1.10.1 destination: 255.255.255.255
 
     if (request->opcode == 1) { // Discover/request
+        uint8_t type = get_dhcp_message_type(data + sizeof(struct dhcp_packet),
+                                             datalen - sizeof(struct dhcp_packet));
+        if (type != DHCP_DISCOVER && type != DHCP_REQUEST) {
+            log_android(ANDROID_LOG_WARN, "DHCP ignored message type %d", type);
+            return 0;
+        }
+
         struct dhcp_packet *response = calloc(500, 1);
 
-        // Hack
-        inet_pton(AF_INET, "10.1.10.1", &u->saddr);
+        // Reply from 10.1.10.1 to 255.255.255.255
+        // write_udp sends from daddr to saddr, use a copy to keep the session addresses
+        struct udp_session reply = *u;
+        inet_pton(AF_INET, "10.1.10.1", &reply.daddr.ip4);
+        inet_pton(AF_INET, "255.255.255.255", &reply.saddr.ip4);
 
         /*
         Discover:
@@ -55,7 +89,7 @@ int check_dhcp(const struct arguments *args, const struct udp_session *u,
         */
 
         memcpy(response, request, sizeof(struct dhcp_packet));
-        response->opcode = (uint8_t) (request->siaddr == 0 ? 2 /* Offer */ : /* Ack */ 4);
+        response->opcode = 2; // Reply, both for offer and ack
         response->secs = 0;
         response->flags = 0;
         memset(&response->ciaddr, 0, sizeof(response->ciaddr));
@@ -64,12 +98,12 @@ int check_dhcp(const struct arguments *args, const struct udp_session *u,
         memset(&response->giaddr, 0, sizeof(response->giaddr));
 
         // https://tools.ietf.org/html/rfc2132
-        uint8_t *options = (uint8_t *) (response + sizeof(struct dhcp_packet));
+        uint8_t *options = (uint8_t *) (response + 1);
 
         int idx = 0;
         *(options + idx++) = 53; // Message type
         *(options + idx++) = 1;
-        *(options + idx++) = (uint8_t) (request->siaddr == 0 ? 2 : 5);
+        *(options + idx++) = (uint8_t) (type == DHCP_DISCOVER ? DHCP_OFFER : DHCP_ACK);
         /*
              1     DHCPDISCOVER
              2     DHCPOFFER
@@ -93,7 +127,8 @@ int check_dhcp(const struct arguments *args, const struct udp_session *u,
 
         *(options + idx++) = 51; // lease time
         *(options + idx++) = 4; // quad
-        *((uint32_t *) (options + idx)) = 3600;
+        uint32_t lease = htonl(3600);
+        memcpy(options + idx, &lease, sizeof(lease));
         idx += 4;
 
         *(options + idx++) = 54; // DHCP
@@ -101,10 +136,13 @@ int check_dhcp(const struct arguments *args, const struct udp_session *u,
         inet_pton(AF_INET, "10.1.10.1", options + idx);
         idx += 4;
 
-        *(options + idx++) = 6; // DNS
-        *(options + idx++) = 4; // IP4 length
-        inet_pton(AF_INET, "8.8.8.8", options + idx);
-        idx += 4;
+        if (args->dhcpDnsCount > 0) {
+            size_t dnslen = args->dhcpDnsCount * sizeof(args->dhcpDns[0]);
+            *(options + idx++) = 6; // DNS
+            *(options + idx++) = (uint8_t) dnslen; // IP4 length * count
+            memcpy(options + idx, args->dhcpDns, dnslen);
+            idx += dnslen;
+        }
 
         *(options + idx++) = 255; // End
 
@@ -117,7 +155,7 @@ int check_dhcp(const struct arguments *args, const struct udp_session *u,
             DHCP option 6: DNS servers 9.7.10.15
          */
 
-        write_udp(args, u, (uint8_t *) response, 500);
+        write_udp(args, &reply, (uint8_t *) response, 500);
 
         free(response);
     }

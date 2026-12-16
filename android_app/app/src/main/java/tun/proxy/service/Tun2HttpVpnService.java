@@ -86,7 +86,7 @@ public class Tun2HttpVpnService extends VpnService {
     private native void jni_init();
 
     private native void jni_start(int tun, boolean fwd53, int rcode, String proxyIp, int proxyPort, int proxyType,
-                                  String proxyUser, String proxyPass, String authChallenge);
+                                  String proxyUser, String proxyPass, String authChallenge, String[] dhcpDns);
 
     private native void jni_stop(int tun);
 
@@ -110,7 +110,7 @@ public class Tun2HttpVpnService extends VpnService {
             if (vpn == null) {
                 throw new IllegalStateException(getString((R.string.msg_start_failed)));
             }
-            startNative(vpn);
+            startNative(vpn, getDhcpDns(lastBuilder));
         }
     }
 
@@ -210,7 +210,23 @@ public class Tun2HttpVpnService extends VpnService {
         return builder;
     }
 
-    private void startNative(ParcelFileDescriptor vpn) {
+    /**
+     * DNS servers to announce by DHCP. DHCPv4 can only carry IPv4 addresses.
+     */
+    private String[] getDhcpDns(Builder builder) {
+        List<String> dnsList = new ArrayList<>();
+        for (String dns : builder.listDns) {
+            if (NetUtil.isValidIPv4Address(dns)) {
+                dnsList.add(dns);
+            }
+        }
+        if (dnsList.isEmpty()) {
+            dnsList.add(getString(R.string.dns_google_primary));
+        }
+        return dnsList.toArray(new String[0]);
+    }
+
+    private void startNative(ParcelFileDescriptor vpn, String[] dhcpDns) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
         final String proxyHost = prefs.getString(PREF_PROXY_HOST, "");
         final int proxyPort = prefs.getInt(PREF_PROXY_PORT, -1);
@@ -244,7 +260,7 @@ public class Tun2HttpVpnService extends VpnService {
                     authChallenge = probeProxyAuthChallenge(finalProxyIp, proxyPort);
                 }
                 jni_start(vpn.getFd(), false, 3, finalProxyIp, proxyPort, proxyType.ordinal(),
-                        proxyUser, proxyPass, authChallenge);
+                        proxyUser, proxyPass, authChallenge, dhcpDns);
                 MyApplication app = (MyApplication) getApplication();
                 if (app != null) {
                     app.storeProxyRunning(true);

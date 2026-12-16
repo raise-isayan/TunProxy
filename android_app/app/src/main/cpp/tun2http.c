@@ -77,11 +77,27 @@ Java_tun_proxy_service_Tun2HttpVpnService_jni_1init(JNIEnv *env, jobject instanc
     }
 }
 
+static void set_dhcp_dns(JNIEnv *env, struct arguments *args, jobjectArray dhcpDns) {
+    args->dhcpDnsCount = 0;
+    jsize count = (*env)->GetArrayLength(env, dhcpDns);
+    for (jsize i = 0; i < count && args->dhcpDnsCount < DHCP_DNS_MAX; i++) {
+        jstring jdns = (jstring) (*env)->GetObjectArrayElement(env, dhcpDns, i);
+        const char *dns = (*env)->GetStringUTFChars(env, jdns, 0);
+        if (inet_pton(AF_INET, dns, &args->dhcpDns[args->dhcpDnsCount]) == 1) {
+            args->dhcpDnsCount++;
+        } else {
+            log_android(ANDROID_LOG_WARN, "DHCP invalid DNS %s", dns);
+        }
+        (*env)->ReleaseStringUTFChars(env, jdns, dns);
+        (*env)->DeleteLocalRef(env, jdns);
+    }
+}
+
 JNIEXPORT void JNICALL
 Java_tun_proxy_service_Tun2HttpVpnService_jni_1start(
         JNIEnv *env, jobject instance, jint tun, jboolean fwd53, jint rcode, jstring proxyIp,
         jint proxyPort, jint proxyType, jstring proxyUser, jstring proxyPass,
-        jstring authChallenge) {
+        jstring authChallenge, jobjectArray dhcpDns) {
 
     const char *proxy_ip = (*env)->GetStringUTFChars(env, proxyIp, 0);
     const char *proxy_user = (*env)->GetStringUTFChars(env, proxyUser, 0);
@@ -115,6 +131,7 @@ Java_tun_proxy_service_Tun2HttpVpnService_jni_1start(
         strcpy(args->proxyIp, proxy_ip);
         args->proxyPort = proxyPort;
         args->proxyType = proxyType;
+        set_dhcp_dns(env, args, dhcpDns);
 
         auth_init(proxy_user, proxy_pass);
         if (auth_enabled() && auth_challenge[0] != '\0') {

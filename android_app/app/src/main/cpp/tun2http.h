@@ -70,6 +70,8 @@
 
 #define MTU 10000
 
+#define DHCP_DNS_MAX 2
+
 struct arguments {
     JNIEnv *env;
     jobject instance;
@@ -79,6 +81,8 @@ struct arguments {
     char proxyIp[128];
     int proxyPort;
     jint proxyType;
+    uint32_t dhcpDns[DHCP_DNS_MAX]; // network notation
+    int dhcpDnsCount;
 };
 
 struct allowed {
@@ -266,6 +270,15 @@ typedef struct dns_rr {
 // DHCP
 
 #define DHCP_OPTION_MAGIC_NUMBER (0x63825363)
+
+#define DHCP_OPTION_PAD 0
+#define DHCP_OPTION_MESSAGE_TYPE 53
+#define DHCP_OPTION_END 255
+
+#define DHCP_DISCOVER 1
+#define DHCP_OFFER 2
+#define DHCP_REQUEST 3
+#define DHCP_ACK 5
 
 typedef struct dhcp_packet {
     uint8_t opcode;
