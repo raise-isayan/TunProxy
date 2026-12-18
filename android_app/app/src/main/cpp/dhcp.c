@@ -1,164 +1,120 @@
+// SPDX-License-Identifier: MIT
+#include "engine.h"
+#include "log.h"
 
+/*
+ * Minimal DHCP server (RFC 2131), always hands out the same lease.
+ *
+ * Message layout: op(0) htype(1) hlen(2) hops(3) xid(4) secs(8) flags(10)
+ * ciaddr(12) yiaddr(16) siaddr(20) giaddr(24) chaddr(28) sname(44) file(108)
+ * cookie(236) options(240)
+ */
 
-#include "tun2http.h"
+#define OFFSET_YIADDR 16
+#define OFFSET_SIADDR 20
+#define OFFSET_CHADDR 28
+#define OFFSET_COOKIE 236
+#define OFFSET_OPTIONS 240
+#define REPLY_LEN 500
+#define UDP_HEADER_LEN 8
+#define MAGIC_COOKIE 0x63825363u
 
-// Get the DHCP message type (option 53), 0 if not found
-static uint8_t get_dhcp_message_type(const uint8_t *options, size_t len) {
-    size_t idx = 0;
-    while (idx < len && options[idx] != DHCP_OPTION_END) {
-        if (options[idx] == DHCP_OPTION_PAD) {
-            idx++;
+#define BOOTREQUEST 1
+#define BOOTREPLY 2
+
+enum dhcp_message {
+    DHCP_DISCOVER = 1,
+    DHCP_OFFER = 2,
+    DHCP_REQUEST = 3,
+    DHCP_ACK = 5
+};
+
+enum dhcp_option {
+    OPTION_PAD = 0,
+    OPTION_NETMASK = 1,
+    OPTION_ROUTER = 3,
+    OPTION_DNS = 6,
+    OPTION_LEASE_TIME = 51,
+    OPTION_MESSAGE_TYPE = 53,
+    OPTION_SERVER_ID = 54,
+    OPTION_END = 255
+};
+
+static const uint8_t server_address[4] = {10, 1, 10, 1};
+static const uint8_t client_address[4] = {10, 1, 10, 2};
+static const uint8_t netmask[4] = {255, 255, 255, 0};
+static const uint8_t lease_time[4] = {0, 0, 0x0E, 0x10}; // 3600 seconds
+
+static int message_type(const uint8_t *options, size_t len) {
+    const uint8_t *end = options + len;
+    for (const uint8_t *p = options; p < end && *p != OPTION_END;) {
+        if (*p == OPTION_PAD) {
+            p++;
             continue;
         }
-        if (idx + 1 >= len || idx + 2 + options[idx + 1] > len) {
-            break; // truncated
+        if (end - p < 2 || end - p < 2 + p[1]) {
+            break;
         }
-        if (options[idx] == DHCP_OPTION_MESSAGE_TYPE && options[idx + 1] == 1) {
-            return options[idx + 2];
+        if (p[0] == OPTION_MESSAGE_TYPE && p[1] == 1) {
+            return p[2];
         }
-        idx += 2 + options[idx + 1];
+        p += 2 + p[1];
     }
-    return 0;
+    return -1;
 }
 
-int check_dhcp(const struct arguments *args, const struct udp_session *u,
-               const uint8_t *data, const size_t datalen) {
+static uint8_t *put_option(uint8_t *p, enum dhcp_option code, const void *value, size_t len) {
+    *p++ = (uint8_t) code;
+    *p++ = (uint8_t) len;
+    memcpy(p, value, len);
+    return p + len;
+}
 
-    // This is untested
-    // Android routing of DHCP is erroneous
-
-    log_android(ANDROID_LOG_WARN, "DHCP check");
-
-    if (u->version != 4) {
-        log_android(ANDROID_LOG_WARN, "DHCP unsupported IP version %d", u->version);
-        return -1;
+bool dhcp_input(struct engine *e, const struct flow_key *key, const uint8_t *data, size_t len) {
+    if (key->version != 4 || len < OFFSET_OPTIONS ||
+        get_be32(data + OFFSET_COOKIE) != MAGIC_COOKIE ||
+        data[1] != 1 || data[2] != 6) { // Ethernet addresses only
+        return false;
+    }
+    if (data[0] != BOOTREQUEST) {
+        return true;
+    }
+    uint8_t answer;
+    switch (message_type(data + OFFSET_OPTIONS, len - OFFSET_OPTIONS)) {
+        case DHCP_DISCOVER:
+            answer = DHCP_OFFER;
+            break;
+        case DHCP_REQUEST:
+            answer = DHCP_ACK;
+            break;
+        default:
+            return true;
     }
 
-    if (datalen < sizeof(struct dhcp_packet)) {
-        log_android(ANDROID_LOG_WARN, "DHCP packet size %d", datalen);
-        return -1;
+    uint8_t *reply = engine_reply_body(e, 4) + UDP_HEADER_LEN;
+    memset(reply, 0, REPLY_LEN);
+    memcpy(reply, data, 8); // up to and including the transaction id
+    reply[0] = BOOTREPLY;
+    memcpy(reply + OFFSET_YIADDR, client_address, 4);
+    memcpy(reply + OFFSET_SIADDR, server_address, 4);
+    memcpy(reply + OFFSET_CHADDR, data + OFFSET_CHADDR, OFFSET_OPTIONS - OFFSET_CHADDR);
+
+    uint8_t *p = reply + OFFSET_OPTIONS;
+    p = put_option(p, OPTION_MESSAGE_TYPE, &answer, 1);
+    p = put_option(p, OPTION_SERVER_ID, server_address, 4);
+    p = put_option(p, OPTION_LEASE_TIME, lease_time, 4);
+    p = put_option(p, OPTION_NETMASK, netmask, 4);
+    p = put_option(p, OPTION_ROUTER, server_address, 4);
+    if (e->config.dhcp_dns_count > 0) {
+        p = put_option(p, OPTION_DNS, e->config.dhcp_dns, (size_t) e->config.dhcp_dns_count * 4);
     }
+    *p = OPTION_END;
 
-    const struct dhcp_packet *request = (struct dhcp_packet *) data;
-
-    if (ntohl(request->option_format) != DHCP_OPTION_MAGIC_NUMBER) {
-        log_android(ANDROID_LOG_WARN, "DHCP invalid magic %x", request->option_format);
-        return -1;
-    }
-
-    if (request->htype != 1 || request->hlen != 6) {
-        log_android(ANDROID_LOG_WARN, "DHCP unknown hardware htype %d hlen %d",
-                    request->htype, request->hlen);
-        return -1;
-    }
-
-    log_android(ANDROID_LOG_WARN, "DHCP opcode", request->opcode);
-
-    // Discover: source 0.0.0.0:68 destination 255.255.255.255:67
-    // Offer: source 10.1.10.1:67 destination 255.255.255.255:68
-    // Request: source 0.0.0.0:68 destination 255.255.255.255:67
-    // Ack: source: 10.1.10.1 destination: 255.255.255.255
-
-    if (request->opcode == 1) { // Discover/request
-        uint8_t type = get_dhcp_message_type(data + sizeof(struct dhcp_packet),
-                                             datalen - sizeof(struct dhcp_packet));
-        if (type != DHCP_DISCOVER && type != DHCP_REQUEST) {
-            log_android(ANDROID_LOG_WARN, "DHCP ignored message type %d", type);
-            return 0;
-        }
-
-        struct dhcp_packet *response = calloc(500, 1);
-
-        // Reply from 10.1.10.1 to 255.255.255.255
-        // write_udp sends from daddr to saddr, use a copy to keep the session addresses
-        struct udp_session reply = *u;
-        inet_pton(AF_INET, "10.1.10.1", &reply.daddr.ip4);
-        inet_pton(AF_INET, "255.255.255.255", &reply.saddr.ip4);
-
-        /*
-        Discover:
-            DHCP option 53: DHCP Discover
-            DHCP option 50: 192.168.1.100 requested
-            DHCP option 55: Parameter Request List:
-            Request Subnet Mask (1), Router (3), Domain Name (15), Domain Name Server (6)
-
-        Request
-            DHCP option 53: DHCP Request
-            DHCP option 50: 192.168.1.100 requested
-            DHCP option 54: 192.168.1.1 DHCP server.
-        */
-
-        memcpy(response, request, sizeof(struct dhcp_packet));
-        response->opcode = 2; // Reply, both for offer and ack
-        response->secs = 0;
-        response->flags = 0;
-        memset(&response->ciaddr, 0, sizeof(response->ciaddr));
-        inet_pton(AF_INET, "10.1.10.2", &response->yiaddr);
-        inet_pton(AF_INET, "10.1.10.1", &response->siaddr);
-        memset(&response->giaddr, 0, sizeof(response->giaddr));
-
-        // https://tools.ietf.org/html/rfc2132
-        uint8_t *options = (uint8_t *) (response + 1);
-
-        int idx = 0;
-        *(options + idx++) = 53; // Message type
-        *(options + idx++) = 1;
-        *(options + idx++) = (uint8_t) (type == DHCP_DISCOVER ? DHCP_OFFER : DHCP_ACK);
-        /*
-             1     DHCPDISCOVER
-             2     DHCPOFFER
-             3     DHCPREQUEST
-             4     DHCPDECLINE
-             5     DHCPACK
-             6     DHCPNAK
-             7     DHCPRELEASE
-             8     DHCPINFORM
-         */
-
-        *(options + idx++) = 1; // subnet mask
-        *(options + idx++) = 4; // IP4 length
-        inet_pton(AF_INET, "255.255.255.0", options + idx);
-        idx += 4;
-
-        *(options + idx++) = 3; // gateway
-        *(options + idx++) = 4; // IP4 length
-        inet_pton(AF_INET, "10.1.10.1", options + idx);
-        idx += 4;
-
-        *(options + idx++) = 51; // lease time
-        *(options + idx++) = 4; // quad
-        uint32_t lease = htonl(3600);
-        memcpy(options + idx, &lease, sizeof(lease));
-        idx += 4;
-
-        *(options + idx++) = 54; // DHCP
-        *(options + idx++) = 4; // IP4 length
-        inet_pton(AF_INET, "10.1.10.1", options + idx);
-        idx += 4;
-
-        if (args->dhcpDnsCount > 0) {
-            size_t dnslen = args->dhcpDnsCount * sizeof(args->dhcpDns[0]);
-            *(options + idx++) = 6; // DNS
-            *(options + idx++) = (uint8_t) dnslen; // IP4 length * count
-            memcpy(options + idx, args->dhcpDns, dnslen);
-            idx += dnslen;
-        }
-
-        *(options + idx++) = 255; // End
-
-        /*
-            DHCP option 53: DHCP Offer
-            DHCP option 1: 255.255.255.0 subnet mask
-            DHCP option 3: 192.168.1.1 router
-            DHCP option 51: 86400s (1 day) IP address lease time
-            DHCP option 54: 192.168.1.1 DHCP server
-            DHCP option 6: DNS servers 9.7.10.15
-         */
-
-        write_udp(args, &reply, (uint8_t *) response, 500);
-
-        free(response);
-    }
-
-    return 0;
+    // The client has no address yet: broadcast the answer
+    struct flow_key to = *key;
+    memcpy(to.dst, server_address, 4);
+    memset(to.src, 0xFF, 4);
+    LOGI("DHCP message %d answered", answer);
+    udp_reply(e, &to, REPLY_LEN);
+    return true;
 }

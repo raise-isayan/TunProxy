@@ -196,12 +196,17 @@ SSLを復号化するには、ローカルプロキシツールのRoot証明書�
 
  gradlew build
 
-## 謝辞
+## ライセンス
 
-アプリ作成にあたりコードの大部分は以下のアプリをベースとして作成しました。
+[MIT License](LICENSE)
 
-* forked from MengAndy/tun2http
-  * https://github.com/MengAndy/tun2http/
+`res/drawable` 配下のうち Android Open Source Project の表記があるアイコンは Apache License 2.0 です。
+
+## 経緯
+
+本アプリは tun2http (https://github.com/forbe/tun2http) のforkとして開始しました。
+パケット処理(ネイティブコード)とVPNサービスは v1.6.2 より後に書き直しています。
+v1.6.2 以前には tun2http およびそのベースとなったプロジェクトのコードが含まれるため、上記ライセンスの対象外です。
 
 ## 開発環境
 

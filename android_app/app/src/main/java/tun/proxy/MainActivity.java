@@ -6,7 +6,6 @@ import android.os.Bundle;
 
 import android.app.AlertDialog;
 import android.content.ComponentName;
-import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
@@ -64,16 +63,18 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
     );
-    Handler statusHandler = new Handler(Looper.getMainLooper());
-    private Tun2HttpVpnService service;
+    private static final long STATUS_INTERVAL = 250; // milliseconds
+    private final Handler statusHandler = new Handler(Looper.getMainLooper());
+    private Tun2HttpVpnService.LocalBinder vpnBinder; // null until the service is bound
     private final ServiceConnection serviceConnection = new ServiceConnection() {
-        public void onServiceConnected(ComponentName className, IBinder binder) {
-            Tun2HttpVpnService.ServiceBinder serviceBinder = (Tun2HttpVpnService.ServiceBinder) binder;
-            service = serviceBinder.getService();
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            vpnBinder = (Tun2HttpVpnService.LocalBinder) binder;
         }
 
-        public void onServiceDisconnected(ComponentName className) {
-            service = null;
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            vpnBinder = null;
         }
     };
 
@@ -135,20 +136,9 @@ public class MainActivity extends AppCompatActivity {
 
         setupProfileSpinner();
 
-        startButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                startVpn();
-            }
-        });
-        stopButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                stopVpn();
-            }
-        });
-        startButton.setEnabled(true);
-        stopButton.setEnabled(false);
+        startButton.setOnClickListener(v -> startVpn());
+        stopButton.setOnClickListener(v -> stopVpn());
+        showStartStop(false);
         loadHostPort();
     }
 
@@ -248,16 +238,12 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Disabled until the state of the service is known
         startButton.setEnabled(false);
         stopButton.setEnabled(false);
-        updateStatus();
-
         refreshProfileSpinner();
-
-        statusHandler.post(statusRunnable);
-
-        Intent intent = new Intent(this, Tun2HttpVpnService.class);
-        bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
+        bindService(new Intent(this, Tun2HttpVpnService.class), serviceConnection, BIND_AUTO_CREATE);
+        pollStatus();
     }
 
     private void refreshProfileSpinner() {
@@ -273,54 +259,36 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    boolean isRunning() {
-        return service != null && service.isRunning();
-    }
-
     @Override
     protected void onPause() {
-        super.onPause();
-        statusHandler.removeCallbacks(statusRunnable);
+        statusHandler.removeCallbacksAndMessages(null);
         unbindService(serviceConnection);
+        super.onPause();
     }
 
-    Runnable statusRunnable = new Runnable() {
-        @Override
-        public void run() {
-            updateStatus();
-            statusHandler.post(statusRunnable);
+    private void pollStatus() {
+        if (vpnBinder != null) {
+            showConnected(vpnBinder.isConnected());
         }
-    };
+        statusHandler.postDelayed(this::pollStatus, STATUS_INTERVAL);
+    }
 
-    void updateStatus() {
-        if (service == null) {
-            return;
+    private void showStartStop(boolean connected) {
+        startButton.setEnabled(!connected);
+        stopButton.setEnabled(connected);
+    }
+
+    // The settings can not be changed while connected
+    private void showConnected(boolean connected) {
+        showStartStop(connected);
+        for (View input : new View[]{hostPortEditText, proxyTypeSpinner, usernameEditText, passwordEditText, profileSpinner}) {
+            input.setEnabled(!connected);
         }
-        boolean running = isRunning();
-        if (running) {
-            startButton.setEnabled(false);
-            hostPortEditText.setEnabled(false);
-            proxyTypeSpinner.setEnabled(false);
-            authMethodSpinner.setEnabled(false);
-            usernameEditText.setEnabled(false);
-            passwordEditText.setEnabled(false);
-            profileSpinner.setEnabled(false);
-            stopButton.setEnabled(true);
-        } else {
-            startButton.setEnabled(true);
-            hostPortEditText.setEnabled(true);
-            proxyTypeSpinner.setEnabled(true);
-            authMethodSpinner.setEnabled(getSelectedProxyType().isAuthSupported());
-            usernameEditText.setEnabled(true);
-            passwordEditText.setEnabled(true);
-            profileSpinner.setEnabled(true);
-            stopButton.setEnabled(false);
-        }
+        authMethodSpinner.setEnabled(!connected && getSelectedProxyType().isAuthSupported());
     }
 
     private void stopVpn() {
-        startButton.setEnabled(true);
-        stopButton.setEnabled(false);
+        showStartStop(false);
         Tun2HttpVpnService.stop(this);
     }
 
@@ -344,7 +312,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 if (connectivityCheck) {
                     boolean reachable = false;
-                    if (NetUtil.isNetworkCapabilities(service)) {
+                    if (NetUtil.isNetworkCapabilities(this)) {
                         reachable = NetUtil.isConnection(host, port);
                     }
                     if (!reachable) {
@@ -361,17 +329,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void proceedWithStartVpn() {
-        Intent i = VpnService.prepare(this);
-        if (i != null) {
-            vpnRequestLauncher.launch(i);
-        } else {
+        // The system asks the user for permission when needed
+        Intent permissionRequest = VpnService.prepare(this);
+        if (permissionRequest == null) {
             vpnPrepared();
+        } else {
+            vpnRequestLauncher.launch(permissionRequest);
         }
     }
 
     private void vpnPrepared() {
-        startButton.setEnabled(false);
-        stopButton.setEnabled(true);
+        showStartStop(true);
         Tun2HttpVpnService.start(this);
     }
 

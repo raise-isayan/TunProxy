@@ -5,24 +5,18 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Binder;
+import android.os.Handler;
 import android.os.IBinder;
-import android.os.Parcel;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
-import android.os.PowerManager;
-import android.os.RemoteException;
-
-import androidx.annotation.NonNull;
-import androidx.core.app.ServiceCompat;
-import androidx.preference.PreferenceManager;
-
 import android.text.TextUtils;
 import android.util.Log;
 import android.widget.Toast;
+
+import androidx.core.app.ServiceCompat;
+import androidx.preference.PreferenceManager;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -31,9 +25,10 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -43,7 +38,7 @@ import tun.utils.NetUtil;
 
 @SuppressLint("VpnServicePolicy")
 public class Tun2HttpVpnService extends VpnService {
-    private static final String TAG = "Tun2Http.Service";
+    private static final String TAG = "TunProxy.Service";
 
     public static final String PREF_PROXY_HOST = "pref_proxy_host";
     public static final String PREF_PROXY_PORT = "pref_proxy_port";
@@ -52,170 +47,184 @@ public class Tun2HttpVpnService extends VpnService {
     public static final String PREF_PROXY_USERNAME = "pref_proxy_username";
     public static final String PREF_PROXY_PASSWORD = "pref_proxy_password";
     private static final int AUTH_PROBE_TIMEOUT = 5000; // milliseconds
-    private static final String ACTION_START = "start";
-    private static final String ACTION_STOP = "stop";
-    private static volatile PowerManager.WakeLock wlInstance = null;
+
+    private static final String ACTION_CONNECT = "tun.proxy.action.CONNECT";
+    private static final String ACTION_DISCONNECT = "tun.proxy.action.DISCONNECT";
 
     static {
         System.loadLibrary("tun2http");
     }
 
-    private ParcelFileDescriptor vpn = null;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    synchronized private static PowerManager.WakeLock getLock(Context context) {
-        if (wlInstance == null) {
-            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
-            wlInstance = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, context.getString(R.string.app_name) + " wakelock");
-            wlInstance.setReferenceCounted(true);
-        }
-        return wlInstance;
-    }
+    // The established VPN interface, null when disconnected. Written on the main thread only,
+    // and while holding the monitor of this object.
+    private volatile ParcelFileDescriptor tunnel;
+
+    private static native int nativeMtu();
+
+    private native boolean nativeStart(int tun, String proxyIp, int proxyPort, int proxyType,
+                                       String proxyUser, String proxyPass, String authChallenge,
+                                       String[] dhcpDns);
+
+    private static native void nativeStop();
 
     public static void start(Context context) {
-        Intent intent = new Intent(context, Tun2HttpVpnService.class);
-        intent.setAction(ACTION_START);
-        context.startService(intent);
+        send(context, ACTION_CONNECT);
     }
 
     public static void stop(Context context) {
-        Intent intent = new Intent(context, Tun2HttpVpnService.class);
-        intent.setAction(ACTION_STOP);
-        context.startService(intent);
+        send(context, ACTION_DISCONNECT);
     }
 
-    private native void jni_init();
+    private static void send(Context context, String action) {
+        context.startService(new Intent(action, null, context, Tun2HttpVpnService.class));
+    }
 
-    private native void jni_start(int tun, boolean fwd53, int rcode, String proxyIp, int proxyPort, int proxyType,
-                                  String proxyUser, String proxyPass, String authChallenge, String[] dhcpDns);
+    /*
+     * Service life cycle
+     */
 
-    private native void jni_stop(int tun);
-
-    private native int jni_get_mtu();
-
-    private native void jni_done();
+    /**
+     * Binder for the activities of this application.
+     */
+    public class LocalBinder extends Binder {
+        public boolean isConnected() {
+            return tunnel != null;
+        }
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
-        return new ServiceBinder();
+        // The system binds with SERVICE_INTERFACE and needs the binder of VpnService
+        IBinder systemBinder = super.onBind(intent);
+        return systemBinder != null ? systemBinder : new LocalBinder();
     }
 
-    public boolean isRunning() {
-        return vpn != null;
-    }
-
-    private void start() {
-        if (vpn == null) {
-            Builder lastBuilder = getBuilder();
-            vpn = startVPN(lastBuilder);
-            if (vpn == null) {
-                throw new IllegalStateException(getString((R.string.msg_start_failed)));
-            }
-            startNative(vpn, getDhcpDns(lastBuilder));
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : null;
+        Log.i(TAG, "onStartCommand " + action);
+        if (ACTION_CONNECT.equals(action)) {
+            connect();
+        } else if (ACTION_DISCONNECT.equals(action)) {
+            disconnect();
         }
-    }
-
-    private void stop() {
-        if (vpn != null) {
-            stopNative(vpn);
-            stopVPN(vpn);
-            vpn = null;
-        }
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+        return START_STICKY;
     }
 
     @Override
     public void onRevoke() {
-        Log.i(TAG, "Revoke");
-
-        stop();
-        vpn = null;
-
+        Log.i(TAG, "VPN permission revoked");
+        disconnect();
         super.onRevoke();
     }
 
-    private ParcelFileDescriptor startVPN(Builder builder) throws SecurityException {
-        try {
-            return builder.establish();
-        } catch (SecurityException ex) {
-            throw ex;
-        } catch (Throwable ex) {
-            Log.e(TAG, ex + "\n" + Log.getStackTraceString(ex));
-            return null;
-        }
+    @Override
+    public void onDestroy() {
+        disconnect();
+        super.onDestroy();
     }
 
-    private Builder getBuilder() {
+    /*
+     * Connection
+     */
 
-        // Build VPN service
-        Builder builder = new Builder();
-        builder.setSession(getString(R.string.app_name));
+    private void connect() {
+        if (tunnel != null) {
+            return;
+        }
+        List<String> dnsServers = selectDnsServers();
+        ParcelFileDescriptor established = configure(dnsServers).establish();
+        if (established == null) {
+            throw new IllegalStateException(getString(R.string.msg_start_failed));
+        }
+        tunnel = established;
+        startProxy(established, getDhcpDns(dnsServers));
+    }
 
-        // VPN address
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
-        String vpn4 = prefs.getString("vpn4", "10.1.10.1");
-        builder.addAddress(vpn4, 32);
-        String vpn6 = prefs.getString("vpn6", "fd00:1:fd00:1:fd00:1:fd00:1");
-        builder.addAddress(vpn6, 128);
-
-        builder.addRoute(getString(R.string.all_ip_ipv4), 0);
-        builder.addRoute(getString(R.string.all_ip_ipv6), 0);
-
-        MyApplication app = (MyApplication) this.getApplication();
-        assert app != null;
-        if (app.loadUseDnsCustom()) {
-            String dns1 = app.loadPrimaryDns(getString((R.string.dns_google_primary)));
-            String dns2 = app.loadSecondaryDns(getString((R.string.dns_google_secondary)));
-            if (!TextUtils.isEmpty(dns1)) {
-                Log.i(TAG, "custom primary DNS:" + dns1);
-                builder.addDnsServer(dns1);
-            }
-            if (!TextUtils.isEmpty(dns2)) {
-                Log.i(TAG, "custom secondary DNS:" + dns2);
-                builder.addDnsServer(dns2);
-            }
-        } else {
-            List<String> dnsList = NetUtil.getDefaultDNS(app.getApplicationContext());
-            for (String dns : dnsList) {
-                Log.i(TAG, "default DNS:" + dns);
-                builder.addDnsServer(dns);
+    private void disconnect() {
+        synchronized (this) {
+            if (tunnel != null) {
+                nativeStop();
+                try {
+                    tunnel.close();
+                } catch (IOException e) {
+                    Log.w(TAG, "Closing the VPN interface failed", e);
+                }
+                tunnel = null;
+                MyApplication.getInstance().storeProxyRunning(false);
             }
         }
-        if (builder.listDns.isEmpty()) {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+    }
+
+    private List<String> selectDnsServers() {
+        MyApplication app = MyApplication.getInstance();
+        if (!app.loadUseDnsCustom()) {
+            return NetUtil.getDefaultDNS(app);
+        }
+        List<String> servers = new ArrayList<>();
+        for (String dns : new String[]{
+                app.loadPrimaryDns(getString(R.string.dns_google_primary)),
+                app.loadSecondaryDns(getString(R.string.dns_google_secondary))}) {
+            if (!TextUtils.isEmpty(dns)) {
+                servers.add(dns);
+            }
+        }
+        return servers;
+    }
+
+    private Builder configure(List<String> dnsServers) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
+        Builder vpn = new Builder()
+                .setSession(getString(R.string.app_name))
+                .setMtu(nativeMtu())
+                .addAddress(prefs.getString("vpn4", "10.1.10.1"), 32)
+                .addAddress(prefs.getString("vpn6", "fd00:1:fd00:1:fd00:1:fd00:1"), 128)
+                .addRoute(getString(R.string.all_ip_ipv4), 0)
+                .addRoute(getString(R.string.all_ip_ipv6), 0);
+
+        Log.i(TAG, "DNS servers " + dnsServers);
+        for (String dns : dnsServers) {
+            vpn.addDnsServer(dns);
+        }
+        if (dnsServers.isEmpty()) {
             Toast.makeText(this, "DNS settings not found", Toast.LENGTH_SHORT).show();
         }
+        selectApplications(vpn);
+        return vpn;
+    }
 
-        // MTU
-        int mtu = jni_get_mtu();
-        Log.i(TAG, "MTU=" + mtu);
-        builder.setMtu(mtu);
-
-        // AAdd list of allowed and disallowed applications
-        if (app.loadVPNMode() == MyApplication.VPNMode.DISALLOW) {
-            Set<String> disallow = app.loadVPNApplication(MyApplication.VPNMode.DISALLOW);
-            Log.d(TAG, "disallowed:" + disallow.size());
-            List<String> notFoundPackageList = new ArrayList<>();
-            builder.addDisallowedApplication(Arrays.asList(disallow.toArray(new String[0])), notFoundPackageList);
-            disallow.removeAll(notFoundPackageList);
-            app.storeVPNApplication(MyApplication.VPNMode.DISALLOW, disallow);
-        } else {
-            Set<String> allow = app.loadVPNApplication(MyApplication.VPNMode.ALLOW);
-            Log.d(TAG, "allowed:" + allow.size());
-            List<String> notFoundPackageList = new ArrayList<>();
-            builder.addAllowedApplication(Arrays.asList(allow.toArray(new String[0])), notFoundPackageList);
-            allow.removeAll(notFoundPackageList);
-            app.storeVPNApplication(MyApplication.VPNMode.ALLOW, allow);
+    /**
+     * Apply the allowed or disallowed applications, and forget those that were uninstalled.
+     */
+    private void selectApplications(Builder vpn) {
+        MyApplication app = MyApplication.getInstance();
+        MyApplication.VPNMode mode = app.loadVPNMode();
+        Set<String> installed = new HashSet<>();
+        for (String packageName : app.loadVPNApplication(mode)) {
+            try {
+                if (mode == MyApplication.VPNMode.DISALLOW) {
+                    vpn.addDisallowedApplication(packageName);
+                } else {
+                    vpn.addAllowedApplication(packageName);
+                }
+                installed.add(packageName);
+            } catch (PackageManager.NameNotFoundException e) {
+                Log.i(TAG, packageName + " is not installed any more");
+            }
         }
-
-        // Add list of allowed applications
-        return builder;
+        Log.d(TAG, mode + " " + installed);
+        app.storeVPNApplication(mode, installed);
     }
 
     /**
      * DNS servers to announce by DHCP. DHCPv4 can only carry IPv4 addresses.
      */
-    private String[] getDhcpDns(Builder builder) {
+    private String[] getDhcpDns(List<String> dnsServers) {
         List<String> dnsList = new ArrayList<>();
-        for (String dns : builder.listDns) {
+        for (String dns : dnsServers) {
             if (NetUtil.isValidIPv4Address(dns)) {
                 dnsList.add(dns);
             }
@@ -226,47 +235,55 @@ public class Tun2HttpVpnService extends VpnService {
         return dnsList.toArray(new String[0]);
     }
 
-    private void startNative(ParcelFileDescriptor vpn, String[] dhcpDns) {
+    private void startProxy(ParcelFileDescriptor tun, String[] dhcpDns) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
-        final String proxyHost = prefs.getString(PREF_PROXY_HOST, "");
-        final int proxyPort = prefs.getInt(PREF_PROXY_PORT, -1);
-        final String proxyTypeName = prefs.getString(PREF_PROXY_TYPE, MyApplication.ProxyType.HTTP.name());
-        final MyApplication.ProxyType proxyType = Enum.valueOf(MyApplication.ProxyType.class, proxyTypeName);
-        final String authMethodName = prefs.getString(PREF_PROXY_AUTH_METHOD, MyApplication.AuthMethod.NONE.name());
-        final MyApplication.AuthMethod authMethod = Enum.valueOf(MyApplication.AuthMethod.class, authMethodName);
-        final boolean useAuth = proxyType.isAuthSupported() && authMethod == MyApplication.AuthMethod.USERNAME_PASSWORD;
-        final String proxyUser = useAuth ? prefs.getString(PREF_PROXY_USERNAME, "") : "";
-        final String proxyPass = useAuth ? prefs.getString(PREF_PROXY_PASSWORD, "") : "";
+        final String host = prefs.getString(PREF_PROXY_HOST, "");
+        final int port = prefs.getInt(PREF_PROXY_PORT, -1);
+        final MyApplication.ProxyType type = MyApplication.ProxyType.valueOf(
+                prefs.getString(PREF_PROXY_TYPE, MyApplication.ProxyType.HTTP.name()));
+        final MyApplication.AuthMethod authMethod = MyApplication.AuthMethod.valueOf(
+                prefs.getString(PREF_PROXY_AUTH_METHOD, MyApplication.AuthMethod.NONE.name()));
+        final boolean useAuth = type.isAuthSupported() && authMethod == MyApplication.AuthMethod.USERNAME_PASSWORD;
+        final String user = useAuth ? prefs.getString(PREF_PROXY_USERNAME, "") : "";
+        final String password = useAuth ? prefs.getString(PREF_PROXY_PASSWORD, "") : "";
 
-        if (NetUtil.isValidHost(proxyHost) && NetUtil.isValiPort(proxyPort)) {
-            new Thread(() -> {
-                String proxyIp = "";
-                try {
-                    InetAddress address = InetAddress.getByName(proxyHost);
-                    proxyIp = address.getHostAddress();
-                } catch (Exception e) {
-                    Log.e(TAG, "DNS resolution failed for " + proxyHost + ": " + e.getMessage());
+        if (!NetUtil.isValidHost(host) || !NetUtil.isValiPort(port)) {
+            return;
+        }
+        new Thread(() -> {
+            String ip;
+            try {
+                ip = InetAddress.getByName(host).getHostAddress();
+            } catch (UnknownHostException e) {
+                Log.e(TAG, "DNS resolution failed for " + host + ": " + e.getMessage());
+                disconnectLater(tun);
+                return;
+            }
+            // HTTP proxy: learn whether Basic or Digest is required before the first request
+            String challenge = "";
+            if (type == MyApplication.ProxyType.HTTP && !TextUtils.isEmpty(user)) {
+                challenge = probeProxyAuthChallenge(ip, port);
+            }
+            synchronized (this) {
+                if (tunnel != tun) {
+                    return; // disconnected in the meantime
                 }
-
-                if (TextUtils.isEmpty(proxyIp)) {
-                    stop();
+                if (nativeStart(tun.getFd(), ip, port, type.ordinal(), user, password, challenge, dhcpDns)) {
+                    MyApplication.getInstance().storeProxyRunning(true);
                     return;
                 }
+            }
+            Log.e(TAG, "The proxy engine could not be started");
+            disconnectLater(tun);
+        }).start();
+    }
 
-                final String finalProxyIp = proxyIp;
-                // HTTP proxy: learn whether Basic or Digest is required before the first request
-                String authChallenge = "";
-                if (proxyType == MyApplication.ProxyType.HTTP && !TextUtils.isEmpty(proxyUser)) {
-                    authChallenge = probeProxyAuthChallenge(finalProxyIp, proxyPort);
-                }
-                jni_start(vpn.getFd(), false, 3, finalProxyIp, proxyPort, proxyType.ordinal(),
-                        proxyUser, proxyPass, authChallenge, dhcpDns);
-                MyApplication app = (MyApplication) getApplication();
-                if (app != null) {
-                    app.storeProxyRunning(true);
-                }
-            }).start();
-        }
+    private void disconnectLater(ParcelFileDescriptor tun) {
+        mainHandler.post(() -> {
+            if (tunnel == tun) {
+                disconnect();
+            }
+        });
     }
 
     /**
@@ -310,231 +327,4 @@ public class Tun2HttpVpnService extends VpnService {
         }
         return "";
     }
-
-    private void stopNative(ParcelFileDescriptor vpn) {
-        try {
-            jni_stop(vpn.getFd());
-
-        } catch (Throwable ex) {
-            // File descriptor might be closed
-            Log.e(TAG, ex + "\n" + Log.getStackTraceString(ex));
-            jni_stop(-1);
-        }
-
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
-        MyApplication app = (MyApplication) this.getApplication();
-        assert app != null;
-        app.storeProxyRunning(false);
-    }
-
-    private void stopVPN(ParcelFileDescriptor pfd) {
-        Log.i(TAG, "Stopping");
-        try {
-            pfd.close();
-        } catch (IOException ex) {
-            Log.e(TAG, ex + "\n" + Log.getStackTraceString(ex));
-        }
-    }
-
-    // Called from native code
-    private void nativeExit(String reason) {
-        Log.w(TAG, "Native exit reason=" + reason);
-        if (reason != null) {
-            SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
-            prefs.edit().putBoolean("enabled", false).apply();
-        }
-    }
-
-    // Called from native code
-    private void nativeError(int error, String message) {
-        Log.w(TAG, "Native error " + error + ": " + message);
-    }
-
-    private boolean isSupported(int protocol) {
-        return (protocol == 1 /* ICMPv4 */ ||
-                protocol == 59 /* ICMPv6 */ ||
-                protocol == 6 /* TCP */ ||
-                protocol == 17 /* UDP */);
-    }
-
-    @Override
-    public void onCreate() {
-        // Native init
-        jni_init();
-        super.onCreate();
-    }
-
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        Log.i(TAG, "Received " + intent);
-        // Handle service restart
-        if (intent == null) {
-            return START_STICKY;
-        }
-
-        if (ACTION_START.equals(intent.getAction())) {
-            start();
-        }
-        if (ACTION_STOP.equals(intent.getAction())) {
-            stop();
-        }
-        return START_STICKY;
-    }
-
-    @Override
-    public void onDestroy() {
-        Log.i(TAG, "Destroy");
-
-        try {
-            if (vpn != null) {
-                stopNative(vpn);
-                stopVPN(vpn);
-                vpn = null;
-            }
-        } catch (Throwable ex) {
-            Log.e(TAG, ex + "\n" + Log.getStackTraceString(ex));
-        }
-
-        jni_done();
-
-        super.onDestroy();
-    }
-
-    public class ServiceBinder extends Binder {
-        @Override
-        public boolean onTransact(int code, Parcel data, Parcel reply, int flags)
-                throws RemoteException {
-            // see Implementation of android.net.VpnService.Callback.onTransact()
-            if (code == IBinder.LAST_CALL_TRANSACTION) {
-                onRevoke();
-                return true;
-            }
-            return super.onTransact(code, data, reply, flags);
-        }
-
-        public Tun2HttpVpnService getService() {
-            return Tun2HttpVpnService.this;
-        }
-    }
-
-    private class Builder extends VpnService.Builder {
-        private int mtu;
-        private final List<String> listAddress = new ArrayList<>();
-        private final List<String> listRoute = new ArrayList<>();
-        private final List<String> listDns = new ArrayList<>();
-
-        private Builder() {
-            super();
-        }
-
-        @NonNull
-        @Override
-        public VpnService.Builder setMtu(int mtu) {
-            this.mtu = mtu;
-            super.setMtu(mtu);
-            return this;
-        }
-
-        @NonNull
-        @Override
-        public Builder addAddress(String address, int prefixLength) {
-            listAddress.add(address + "/" + prefixLength);
-            super.addAddress(address, prefixLength);
-            return this;
-        }
-
-        @NonNull
-        @Override
-        public Builder addRoute(String address, int prefixLength) {
-            listRoute.add(address + "/" + prefixLength);
-            super.addRoute(address, prefixLength);
-            return this;
-        }
-
-        @NonNull
-        @Override
-        public Builder addDnsServer(InetAddress address) {
-            listDns.add(address.getHostAddress());
-            super.addDnsServer(address);
-            return this;
-        }
-
-        @NonNull
-        @Override
-        public Builder addDnsServer(String address) {
-//            listDns.add(address);
-            super.addDnsServer(address);
-            return this;
-        }
-
-        // min sdk 26
-        public void addAllowedApplication(final List<String> packageList, final List<String> notFoundPackegeList) {
-            for (String pkg : packageList) {
-                try {
-                    Log.i(TAG, "allowed:" + pkg);
-                    addAllowedApplication(pkg);
-                } catch (PackageManager.NameNotFoundException e) {
-                    notFoundPackegeList.add(pkg);
-                }
-            }
-        }
-
-        public void addDisallowedApplication(final List<String> packageList, final List<String> notFoundPackegeList) {
-            //
-            for (String pkg : packageList) {
-                try {
-                    Log.i(TAG, "disallowed:" + pkg);
-                    addDisallowedApplication(pkg);
-                } catch (PackageManager.NameNotFoundException e) {
-                    notFoundPackegeList.add(pkg);
-                }
-            }
-        }
-
-        @Override
-        public boolean equals(Object obj) {
-            Builder other = (Builder) obj;
-
-            if (other == null) {
-                return false;
-            }
-
-            if (this.mtu != other.mtu) {
-                return false;
-            }
-
-            if (this.listAddress.size() != other.listAddress.size()) {
-                return false;
-            }
-
-            if (this.listRoute.size() != other.listRoute.size()) {
-                return false;
-            }
-
-            if (this.listDns.size() != other.listDns.size()) {
-                return false;
-            }
-
-            for (String address : this.listAddress) {
-                if (!other.listAddress.contains(address)) {
-                    return false;
-                }
-            }
-
-            for (String route : this.listRoute) {
-                if (!other.listRoute.contains(route)) {
-                    return false;
-                }
-            }
-
-            for (String dns : this.listDns) {
-                if (!other.listDns.contains(dns)) {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-    }
-
 }

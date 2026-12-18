@@ -194,12 +194,17 @@ Please refer to the following web site as a solution
 
  gradlew build
 
-## Base application
+## License
 
-Most of the code was created based on the following applications for creating applications.
+[MIT License](LICENSE)
 
-* forked from MengAndy/tun2http
-  * https://github.com/MengAndy/tun2http/
+Icons under `res/drawable` that carry an Android Open Source Project notice are licensed under the Apache License 2.0.
+
+## History
+
+This application started as a fork of tun2http (https://github.com/forbe/tun2http).
+The packet processing (native code) and the VPN service were rewritten after v1.6.2.
+The license above does not apply to v1.6.2 and earlier, which contain code of tun2http and of the projects it was based on.
 
 ## Development environment
 

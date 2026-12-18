@@ -1,1598 +1,751 @@
-#include "tun2http.h"
-#include "tls.h"
-#include "http.h"
+// SPDX-License-Identifier: MIT
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdlib.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+
 #include "auth.h"
+#include "bytebuf.h"
+#include "engine.h"
+#include "http_request.h"
+#include "log.h"
+#include "proxy_handshake.h"
+#include "sni.h"
 
-extern struct ng_session *ng_session;
+/*
+ * Terminates the TCP connections of the applications (RFC 9293) and relays the
+ * data over ordinary sockets.
+ *
+ *   application --tun--> up ---(http conversion)---> out ---> socket
+ *   application <--tun-- down <---------------------------- socket
+ *
+ * "down" holds everything that is not acknowledged by the application yet, so
+ * that it can be sent again. Data arriving out of order is not stored, the
+ * application side (the local kernel) will send it again.
+ */
 
-static int should_redirect(const struct arguments *args, int port) {
-    if (port == args->proxyPort) return 0;
-    if (port == 53 && !args->fwd53) return 0;
-    return 1;
+#define TCP_HEADER_LEN 20
+#define FLAG_FIN 0x01
+#define FLAG_SYN 0x02
+#define FLAG_RST 0x04
+#define FLAG_PSH 0x08
+#define FLAG_ACK 0x10
+
+#define OPT_END 0
+#define OPT_NOP 1
+#define OPT_MSS 2
+#define OPT_WINDOW_SCALE 3
+
+#define PORT_DNS 53
+#define PORT_HTTP 80
+#define PORT_HTTPS 443
+
+#define UP_LIMIT (256 * 1024)
+#define DOWN_LIMIT (512 * 1024)
+#define READ_SIZE (64 * 1024)
+#define SMALL_WINDOW (16 * 1024)
+#define RECEIVE_SCALE 3 // enough to announce UP_LIMIT
+#define DEFAULT_MSS 536
+#define HELLO_LIMIT (32 * 1024)
+
+#define CONNECT_TIMEOUT_MS 30000
+#define HALF_CLOSED_TIMEOUT_MS 120000
+#define IDLE_TIMEOUT_MS 3600000
+#define HELLO_TIMEOUT_MS 1000 // for the rest of a ClientHello
+#define RETRANSMIT_MS 500
+#define RETRANSMIT_MAX_MS 8000
+#define RETRANSMIT_TRIES 8
+#define FAST_RETRANSMIT_ACKS 3
+
+// Socket side
+enum stage {
+    STAGE_CONNECTING, // waiting for the socket
+    STAGE_FIRST_DATA, // connected to the proxy, the request depends on the first data
+    STAGE_HANDSHAKE,  // waiting for the proxy to open the tunnel
+    STAGE_RELAY
+};
+
+struct tcp_flow {
+    struct flow base;
+    enum stage stage;
+    bool via_proxy;
+
+    // Application side, sequence numbers as in RFC 9293
+    bool syn_sent;        // SYN-ACK was sent
+    bool established;     // SYN-ACK was acknowledged
+    uint16_t mss;         // largest segment to send
+    bool scaling;         // window scaling is in use
+    uint8_t send_scale;
+    uint32_t irs;         // initial sequence number of the application
+    uint32_t rcv_nxt;
+    uint32_t snd_una;
+    uint32_t snd_nxt;     // includes FIN
+    uint32_t snd_wnd;
+    uint32_t announced;   // receive window in the last segment sent
+    bool fin_received;
+    bool fin_sent;
+    bool fin_acked;
+    int duplicate_acks;
+
+    // Retransmission or window probe
+    int64_t timer;        // 0 when not running
+    int tries;
+
+    // Socket side
+    bool eof;             // the remote side sent everything
+    bool write_shutdown;
+    bool write_blocked;
+    int64_t hello_deadline;
+    struct bytebuf up;
+    struct bytebuf out;
+    struct bytebuf down;  // starts at snd_una
+    struct bytebuf reply; // of the proxy during the handshake
+    struct proxy_handshake handshake;
+    bool http;            // requests are converted for a HTTP proxy
+    struct http_request_stream request;
+};
+
+static bool seq_before(uint32_t a, uint32_t b) {
+    return (int32_t) (a - b) < 0;
 }
 
-static int is_http_payload(const uint8_t *data, size_t len) {
-    if (len < 10) return 0;
+// Application side
 
-    if (data[0] < 'A' || data[0] > 'Z') return 0;
-    if (len >= strlen("CONNECT ") && memcmp(data, "CONNECT ", 8) == 0) return 0;
+static size_t receive_space(const struct tcp_flow *t) {
+    return t->up.len < UP_LIMIT ? UP_LIMIT - t->up.len : 0;
+}
 
-    for (size_t i = 3; i < len - 8; i++) {
-        if (data[i] == '\r' || data[i] == '\n') break;
-        if (memcmp(data + i, " HTTP/1.", 8) == 0) {
-            return 1;
+static bool send_segment(struct engine *e, struct tcp_flow *t, uint32_t seq, uint8_t flags,
+                         const uint8_t *data, size_t len) {
+    const struct flow_key *key = &t->base.key;
+    uint8_t *tcp = engine_reply_body(e, key->version);
+    size_t header = TCP_HEADER_LEN;
+    size_t window = receive_space(t);
+
+    if (flags & FLAG_SYN) {
+        tcp[header++] = OPT_MSS;
+        tcp[header++] = 4;
+        put_be16(tcp + header, (uint16_t) (TUN_MTU - ip_header_len(key->version) - TCP_HEADER_LEN));
+        header += 2;
+        if (t->scaling) {
+            tcp[header++] = OPT_NOP;
+            tcp[header++] = OPT_WINDOW_SCALE;
+            tcp[header++] = 3;
+            tcp[header++] = RECEIVE_SCALE;
+        }
+    } else if (t->scaling) {
+        window >>= RECEIVE_SCALE;
+    }
+    if (window > 0xFFFF) {
+        window = 0xFFFF;
+    }
+    t->announced = (uint32_t) (t->scaling && !(flags & FLAG_SYN) ? window << RECEIVE_SCALE : window);
+
+    put_be16(tcp, key->dport);
+    put_be16(tcp + 2, key->sport);
+    put_be32(tcp + 4, seq);
+    put_be32(tcp + 8, flags & FLAG_ACK ? t->rcv_nxt : 0);
+    tcp[12] = (uint8_t) (header / 4 << 4);
+    tcp[13] = flags;
+    put_be16(tcp + 14, (uint16_t) window);
+    put_be32(tcp + 16, 0); // checksum, urgent pointer
+    if (len > 0) {
+        memcpy(tcp + header, data, len);
+    }
+    put_be16(tcp + 16, packet_reply_checksum(key, tcp, header + len));
+    return engine_reply(e, key, header + len);
+}
+
+static void send_ack(struct engine *e, struct tcp_flow *t) {
+    send_segment(e, t, t->snd_nxt, FLAG_ACK, NULL, 0);
+}
+
+static void send_syn_ack(struct engine *e, struct tcp_flow *t) {
+    send_segment(e, t, t->snd_una, FLAG_SYN | FLAG_ACK, NULL, 0);
+}
+
+// Give up: tell the application and forget the connection
+static void tcp_abort(struct engine *e, struct tcp_flow *t) {
+    if (!t->base.closed) {
+        send_segment(e, t, t->snd_nxt, FLAG_RST | FLAG_ACK, NULL, 0);
+        flow_close(e, &t->base);
+    }
+}
+
+// Reset for a segment that does not belong to a connection, RFC 9293 3.10.7.1
+static void refuse(struct engine *e, const struct flow_key *key, uint32_t seq, uint32_t ack,
+                   uint8_t flags, size_t len) {
+    if (flags & FLAG_RST) {
+        return;
+    }
+    struct tcp_flow t = {.base.key = *key};
+    if (flags & FLAG_ACK) {
+        send_segment(e, &t, ack, FLAG_RST, NULL, 0);
+    } else {
+        t.rcv_nxt = seq + (uint32_t) len + (flags & FLAG_SYN ? 1 : 0) + (flags & FLAG_FIN ? 1 : 0);
+        send_segment(e, &t, 0, FLAG_RST | FLAG_ACK, NULL, 0);
+    }
+}
+
+// Deadline of the flow: whichever comes first of inactivity and the timers
+static void schedule(struct engine *e, struct tcp_flow *t) {
+    int64_t timeout = IDLE_TIMEOUT_MS;
+    if (t->stage == STAGE_CONNECTING || t->stage == STAGE_HANDSHAKE || !t->established) {
+        timeout = CONNECT_TIMEOUT_MS;
+    } else if (t->fin_received || t->fin_sent) {
+        timeout = HALF_CLOSED_TIMEOUT_MS;
+    }
+    int64_t deadline = t->base.last_active + timeout;
+    if (t->timer != 0 && t->timer < deadline) {
+        deadline = t->timer;
+    }
+    if (t->hello_deadline != 0 && t->hello_deadline < deadline) {
+        deadline = t->hello_deadline;
+    }
+    flow_set_deadline(e, &t->base, deadline);
+}
+
+static void restart_timer(struct engine *e, struct tcp_flow *t) {
+    int64_t delay = (int64_t) RETRANSMIT_MS << t->tries;
+    t->timer = e->now + (delay < RETRANSMIT_MAX_MS ? delay : RETRANSMIT_MAX_MS);
+}
+
+// Bytes of "down" that were sent and not acknowledged
+static size_t in_flight(const struct tcp_flow *t) {
+    return t->snd_nxt - t->snd_una - (t->fin_sent && !t->fin_acked ? 1 : 0);
+}
+
+// Send as much data as the window of the application allows
+static void push_down(struct engine *e, struct tcp_flow *t) {
+    if (!t->established) {
+        return;
+    }
+    size_t sent = in_flight(t);
+    while (sent < t->down.len && sent < t->snd_wnd) {
+        size_t n = t->down.len - sent;
+        if (n > t->snd_wnd - sent) {
+            n = t->snd_wnd - sent;
+        }
+        if (n > t->mss) {
+            n = t->mss;
+        }
+        uint8_t flags = sent + n == t->down.len ? FLAG_ACK | FLAG_PSH : FLAG_ACK;
+        if (!send_segment(e, t, t->snd_nxt, flags, bb_data(&t->down) + sent, n)) {
+            break; // the timer takes care of it
+        }
+        t->snd_nxt += (uint32_t) n;
+        sent += n;
+    }
+    if (t->eof && !t->fin_sent && sent == t->down.len) {
+        send_segment(e, t, t->snd_nxt, FLAG_FIN | FLAG_ACK, NULL, 0);
+        t->snd_nxt++;
+        t->fin_sent = true;
+    }
+    bool waiting = t->down.len > 0 || t->snd_nxt != t->snd_una;
+    if (!waiting) {
+        t->timer = 0;
+    } else if (t->timer == 0) {
+        restart_timer(e, t);
+    }
+}
+
+// Go back to the first unacknowledged byte
+static void retransmit(struct engine *e, struct tcp_flow *t) {
+    t->snd_nxt = t->snd_una;
+    t->fin_sent = false;
+    push_down(e, t);
+}
+
+static void timer_expired(struct engine *e, struct tcp_flow *t) {
+    if (t->established && t->snd_wnd == 0 && t->down.len > 0) {
+        // Window probe: an old sequence number makes the application send an ACK.
+        // The connection stays open as long as these are answered.
+        if (t->tries < RETRANSMIT_TRIES) {
+            t->tries++;
+        }
+        send_segment(e, t, t->snd_una - 1, FLAG_ACK, NULL, 0);
+        restart_timer(e, t);
+        return;
+    }
+    if (++t->tries > RETRANSMIT_TRIES) {
+        LOGW("TCP: no acknowledgement from the application");
+        tcp_abort(e, t);
+        return;
+    }
+    restart_timer(e, t);
+    if (!t->established) {
+        send_syn_ack(e, t);
+    } else {
+        retransmit(e, t);
+    }
+}
+
+// Socket side
+
+static void update_interest(struct engine *e, struct tcp_flow *t) {
+    uint32_t events = 0;
+    if (t->stage == STAGE_CONNECTING) {
+        events = EPOLLOUT;
+    } else {
+        if (!t->eof && t->down.len < DOWN_LIMIT) {
+            events |= EPOLLIN;
+        }
+        if (t->write_blocked) {
+            events |= EPOLLOUT;
         }
     }
-    return 0;
+    flow_set_interest(e, &t->base, events);
 }
 
-// Returns 4 or 6 when host is an IP literal (addr filled in), otherwise 0
-static int parse_ip_literal(const char *host, uint8_t *addr) {
-    if (inet_pton(AF_INET, host, addr) == 1) return 4;
-    if (inet_pton(AF_INET6, host, addr) == 1) return 6;
-    return 0;
-}
-
-// SOCKS4 / SOCKS4a CONNECT request, returns the length or -1 (IPv6 is not supported)
-static int build_socks4_request(const struct tcp_session *t, uint8_t *buf, size_t size) {
-    uint8_t addr[16];
-    int type = parse_ip_literal(t->hostname, addr);
-    size_t hostlen = strlen(t->hostname);
-    if (type == 6 || (type == 0 && hostlen == 0) || 9 + hostlen + 1 > size) return -1;
-
-    int len = 0;
-    buf[len++] = 0x04; // VN
-    buf[len++] = 0x01; // CD: CONNECT
-    memcpy(buf + len, &t->dest, 2); // DSTPORT
-    len += 2;
-    if (type == 4) {
-        memcpy(buf + len, addr, 4); // DSTIP
-        len += 4;
-        buf[len++] = 0x00; // USERID (empty)
+static bool open_socket(struct engine *e, struct tcp_flow *t) {
+    struct sockaddr_storage address;
+    socklen_t len;
+    if (t->via_proxy) {
+        address = e->config.proxy;
+        len = e->config.proxy_len;
     } else {
-        // SOCKS4a: DSTIP 0.0.0.x (x != 0), hostname follows USERID
-        buf[len++] = 0x00;
-        buf[len++] = 0x00;
-        buf[len++] = 0x00;
-        buf[len++] = 0x01;
-        buf[len++] = 0x00; // USERID (empty)
-        memcpy(buf + len, t->hostname, hostlen + 1);
-        len += (int) hostlen + 1;
+        len = flow_remote_address(&t->base.key, &address);
     }
-    return len;
+    int fd = engine_socket(e, address.ss_family, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        return false;
+    }
+    int on = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    if (connect(fd, (struct sockaddr *) &address, len) != 0 && errno != EINPROGRESS) {
+        LOGW("TCP connect: %s", strerror(errno));
+        close(fd);
+        return false;
+    }
+    flow_set_fd(e, &t->base, fd);
+    t->stage = STAGE_CONNECTING;
+    t->write_blocked = false;
+    return true;
 }
 
-// SOCKS5 CONNECT request, returns the length or -1
-static int build_socks5_request(const struct tcp_session *t, uint8_t *buf, size_t size) {
-    uint8_t addr[16];
-    int type = parse_ip_literal(t->hostname, addr);
-    size_t hostlen = strlen(t->hostname);
-    if ((type == 0 && (hostlen == 0 || hostlen > 255)) || 7 + 16 + hostlen > size) return -1;
+// Write a buffer to the socket, returns false on errors
+static bool write_socket(struct tcp_flow *t, struct bytebuf *b) {
+    while (b->len > 0 && !t->write_blocked) {
+        ssize_t n = send(t->base.fd, bb_data(b), b->len, MSG_NOSIGNAL);
+        if (n >= 0) {
+            bb_drop(b, (size_t) n);
+        } else if (errno == EAGAIN) {
+            t->write_blocked = true;
+        } else if (errno != EINTR) {
+            LOGW("TCP send: %s", strerror(errno));
+            return false;
+        }
+    }
+    return true;
+}
 
-    int len = 0;
-    buf[len++] = 0x05; // VER
-    buf[len++] = 0x01; // CMD: CONNECT
-    buf[len++] = 0x00; // RSV
-    if (type == 4) {
-        buf[len++] = 0x01; // ATYP: IPv4
-        memcpy(buf + len, addr, 4);
-        len += 4;
-    } else if (type == 6) {
-        buf[len++] = 0x04; // ATYP: IPv6
-        memcpy(buf + len, addr, 16);
-        len += 16;
+static bool start_handshake(struct tcp_flow *t) {
+    t->stage = STAGE_HANDSHAKE;
+    bb_free(&t->out);
+    bb_free(&t->reply);
+    if (!handshake_start(&t->handshake, &t->out)) {
+        LOGW("TCP: destination %s is not supported by the proxy type", t->handshake.host);
+        return false;
+    }
+    return true;
+}
+
+// The first data decides how the proxy is used. Returns false on errors.
+static bool select_proxy_request(struct engine *e, struct tcp_flow *t) {
+    const struct flow_key *key = &t->base.key;
+    struct proxy_handshake *h = &t->handshake;
+    const uint8_t *data = bb_data(&t->up);
+
+    enum sni_result sni = sni_extract(data, t->up.len, h->host, sizeof(h->host));
+    if (sni == SNI_INCOMPLETE && t->up.len < HELLO_LIMIT && !t->fin_received) {
+        if (t->hello_deadline == 0) {
+            t->hello_deadline = e->now + HELLO_TIMEOUT_MS;
+        }
+        if (e->now < t->hello_deadline) {
+            return true;
+        }
+    }
+    t->hello_deadline = 0;
+    if (sni != SNI_FOUND) {
+        inet_ntop(key->version == 4 ? AF_INET : AF_INET6, key->dst, h->host, sizeof(h->host));
+    }
+    h->port = key->dport;
+    h->type = e->config.proxy_type;
+
+    bool tunnel = h->type != PROXY_HTTP || sni != SNI_NOT_TLS || key->dport == PORT_HTTPS ||
+                  (key->dport != PORT_HTTP && !http_is_request(data, t->up.len));
+    if (tunnel) {
+        return start_handshake(t);
+    }
+    t->http = true;
+    t->stage = STAGE_RELAY;
+    return true;
+}
+
+// Move data of the application towards the socket, returns false on errors
+static bool pump_up(struct engine *e, struct tcp_flow *t) {
+    if (t->stage == STAGE_FIRST_DATA && t->up.len > 0 && !select_proxy_request(e, t)) {
+        return false;
+    }
+    if (t->stage == STAGE_FIRST_DATA && t->fin_received && t->up.len == 0) {
+        t->stage = STAGE_RELAY; // closed without sending anything
+    }
+    if (t->stage == STAGE_CONNECTING || t->base.fd < 0) {
+        return true;
+    }
+    if (!write_socket(t, &t->out)) {
+        return false;
+    }
+    if (t->stage != STAGE_RELAY) {
+        return true;
+    }
+    if (t->http) {
+        if (t->out.len == 0 && t->up.len > 0 &&
+            !http_request_convert(&t->request, &t->up, &t->out, t->fin_received)) {
+            return false;
+        }
+        if (!write_socket(t, &t->out)) {
+            return false;
+        }
+    } else if (!write_socket(t, &t->up)) {
+        return false;
+    }
+    if (t->fin_received && !t->write_shutdown && t->up.len == 0 && t->out.len == 0) {
+        shutdown(t->base.fd, SHUT_WR);
+        t->write_shutdown = true;
+    }
+    return true;
+}
+
+static bool handle_proxy_reply(struct engine *e, struct tcp_flow *t) {
+    switch (handshake_receive(&t->handshake, &t->reply, &t->out)) {
+        case HANDSHAKE_PENDING:
+            return true;
+        case HANDSHAKE_DONE:
+            t->stage = STAGE_RELAY;
+            // The remote side may have been faster than we are
+            if (!bb_append(&t->down, bb_data(&t->reply), t->reply.len)) {
+                return false;
+            }
+            bb_free(&t->reply);
+            return true;
+        case HANDSHAKE_RECONNECT:
+            return open_socket(e, t);
+        case HANDSHAKE_FAILED:
+            break;
+    }
+    LOGW("The proxy refused %s:%u (%d)", t->handshake.host, t->handshake.port, t->handshake.error);
+    return false;
+}
+
+static bool read_socket(struct engine *e, struct tcp_flow *t) {
+    bool handshake = t->stage == STAGE_HANDSHAKE;
+    struct bytebuf *b = handshake ? &t->reply : &t->down;
+    uint8_t *dst = bb_reserve(b, READ_SIZE);
+    if (dst == NULL) {
+        return false;
+    }
+    ssize_t n = recv(t->base.fd, dst, READ_SIZE, 0);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EINTR) {
+            bb_drop(b, 0); // release the memory when the buffer is empty
+            return true;
+        }
+        LOGW("TCP receive: %s", strerror(errno));
+        return false;
+    }
+    t->base.last_active = e->now;
+    if (n == 0) {
+        t->eof = true;
+        return !handshake;
+    }
+    if (handshake) {
+        bb_commit(b, (size_t) n);
+        return handle_proxy_reply(e, t);
+    }
+    // Requests that follow can be authenticated once the challenge is known
+    if (t->http && auth_enabled() && http_status(dst, (size_t) n) == 407) {
+        size_t head = http_head_length(dst, (size_t) n);
+        auth_parse_challenge((const char *) dst, head > 0 ? head : (size_t) n, NULL);
+    }
+    bb_commit(b, (size_t) n);
+    return true;
+}
+
+static bool socket_connected(struct engine *e, struct tcp_flow *t) {
+    t->base.last_active = e->now;
+    if (t->syn_sent) {
+        return start_handshake(t); // connected again to send the credentials
+    }
+    t->stage = t->via_proxy ? STAGE_FIRST_DATA : STAGE_RELAY;
+    t->syn_sent = true;
+    send_syn_ack(e, t);
+    t->snd_nxt++;
+    restart_timer(e, t);
+    return true;
+}
+
+// Bring everything up to date after something has changed
+static void settle(struct engine *e, struct tcp_flow *t, bool ok) {
+    if (t->base.closed) {
+        return;
+    }
+    if (!ok || !pump_up(e, t)) {
+        tcp_abort(e, t);
+        return;
+    }
+    push_down(e, t);
+    if (t->eof && t->write_shutdown) {
+        flow_set_fd(e, &t->base, -1);
+        if (t->fin_acked) {
+            flow_close(e, &t->base);
+            return;
+        }
+    }
+    // Tell the application when there is space again
+    if (t->established && t->announced < SMALL_WINDOW && receive_space(t) >= UP_LIMIT / 2 &&
+        !t->fin_received) {
+        send_ack(e, t);
+    }
+    update_interest(e, t);
+    schedule(e, t);
+}
+
+static void tcp_event(struct engine *e, struct flow *f, uint32_t events) {
+    struct tcp_flow *t = (struct tcp_flow *) f;
+    bool ok = true;
+    if (events & EPOLLERR) {
+        int error = 0;
+        socklen_t len = sizeof(error);
+        getsockopt(f->fd, SOL_SOCKET, SO_ERROR, &error, &len);
+        LOGW("TCP socket: %s", strerror(error));
+        ok = false;
+    } else if (t->stage == STAGE_CONNECTING) {
+        ok = socket_connected(e, t);
     } else {
-        buf[len++] = 0x03; // ATYP: DOMAINNAME
-        buf[len++] = (uint8_t) hostlen;
-        memcpy(buf + len, t->hostname, hostlen);
-        len += (int) hostlen;
+        if (events & EPOLLOUT) {
+            t->write_blocked = false;
+        }
+        if ((events & (EPOLLIN | EPOLLHUP)) && !t->eof) {
+            ok = read_socket(e, t);
+        }
     }
-    memcpy(buf + len, &t->dest, 2); // DST.PORT
-    len += 2;
-    return len;
+    settle(e, t, ok);
 }
 
-// Proxy reply parsers: length of a complete successful reply, 0 if incomplete, -1 on failure
-static int parse_socks4_reply(const uint8_t *buf, size_t len) {
-    // VN(0x00) CD(0x5A = granted) DSTPORT(2) DSTIP(4)
-    if (len >= 1 && buf[0] != 0x00) return -1;
-    if (len >= 2 && buf[1] != 0x5A) return -1;
-    return len >= 8 ? 8 : 0;
-}
-
-static int parse_socks5_reply(const uint8_t *buf, size_t len) {
-    // VER REP RSV ATYP BND.ADDR BND.PORT
-    if (len >= 1 && buf[0] != 0x05) return -1;
-    if (len >= 2 && buf[1] != 0x00) return -1;
-    if (len < 5) return 0;
-    size_t need;
-    switch (buf[3]) {
-        case 0x01: need = 4 + 4 + 2; break;
-        case 0x04: need = 4 + 16 + 2; break;
-        case 0x03: need = 4 + 1 + buf[4] + 2; break;
-        default: return -1;
+static void tcp_deadline(struct engine *e, struct flow *f) {
+    struct tcp_flow *t = (struct tcp_flow *) f;
+    if (t->timer != 0 && t->timer <= e->now) {
+        timer_expired(e, t);
+        if (f->closed) {
+            return;
+        }
     }
-    return len >= need ? (int) need : 0;
-}
-
-// Remove an already peeked proxy reply from the socket
-static int consume_reply(int sock, int len) {
-    uint8_t tmp[512];
-    while (len > 0) {
-        ssize_t n = recv(sock, tmp, (size_t) len < sizeof(tmp) ? (size_t) len : sizeof(tmp), 0);
-        if (n <= 0) return 0;
-        len -= (int) n;
+    if (t->hello_deadline != 0 && t->hello_deadline <= e->now) {
+        settle(e, t, true);
+        if (f->closed) {
+            return;
+        }
     }
-    return 1;
-}
-
-// Length of the HTTP reply header including the blank line, 0 if incomplete
-static int http_header_length(const uint8_t *buf, size_t len) {
-    for (size_t i = 0; i + 4 <= len; i++) {
-        if (memcmp(buf + i, "\r\n\r\n", 4) == 0) return (int) (i + 4);
-    }
-    return 0;
-}
-
-// Status code of a "HTTP/1.x NNN ..." reply, -1 if malformed
-static int http_status_code(const uint8_t *buf, size_t len) {
-    if (len < 12 || memcmp(buf, "HTTP/1.", 7) != 0 || buf[8] != ' ') return -1;
-    if (!isdigit(buf[9]) || !isdigit(buf[10]) || !isdigit(buf[11])) return -1;
-    return (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
-}
-
-static int send_http_connect(const struct tcp_session *t, int sock) {
-    char target[600];
-    char authorization[2048];
-    char request[3300];
-    // IPv6 literal must be enclosed in brackets
-    int ipv6 = (strchr(t->hostname, ':') != NULL);
-    snprintf(target, sizeof(target), "%s%s%s:%d",
-             ipv6 ? "[" : "", t->hostname, ipv6 ? "]" : "", ntohs(t->dest));
-    if (auth_build_header("CONNECT", target, authorization, sizeof(authorization)) <= 0) {
-        authorization[0] = '\0';
-    }
-    int len = snprintf(request, sizeof(request), "CONNECT %s HTTP/1.0\r\nHost: %s\r\n%s\r\n",
-                       target, target, authorization);
-    if (len <= 0 || (size_t) len >= sizeof(request)) return -1;
-    return send(sock, request, (size_t) len, MSG_NOSIGNAL) == len ? 0 : -1;
-}
-
-static int send_socks5_connect(const struct tcp_session *t, int sock) {
-    uint8_t request[300];
-    int reqlen = build_socks5_request(t, request, sizeof(request));
-    if (reqlen < 0) return -1;
-    return send(sock, request, (size_t) reqlen, MSG_NOSIGNAL) == reqlen ? 0 : -1;
-}
-
-// The proxy answered 407: learn the challenge and connect again to send the credentials
-static int retry_proxy_auth(const struct arguments *args, struct ng_session *s,
-                            const uint8_t *reply, size_t len, int epoll_fd) {
-    if (!auth_enabled()) return 0;
-
-    int stale = 0;
-    if (!auth_parse_challenge((const char *) reply, len, &stale)) return 0;
-    // Retry once, more often only when the digest nonce was expired
-    if ((s->tcp.auth_retry > 0 && !stale) || s->tcp.auth_retry >= HTTP_AUTH_MAX_RETRY) return 0;
-
-    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, s->socket, NULL);
-    close(s->socket);
-
-    struct allowed redirect;
-    strcpy(redirect.raddr, args->proxyIp);
-    redirect.rport = args->proxyPort;
-    s->socket = open_tcp_socket(args, &s->tcp, &redirect);
-    if (s->socket < 0) return 0;
-
-    s->tcp.auth_retry++;
-    s->tcp.connect_sent = TCP_CONNECT_RETRY;
-
-    // Wait until connected
-    memset(&s->ev, 0, sizeof(struct epoll_event));
-    s->ev.events = EPOLLOUT | EPOLLERR;
-    s->ev.data.ptr = s;
-    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, s->socket, &s->ev)) {
-        log_android(ANDROID_LOG_ERROR, "epoll add tcp error %d: %s", errno, strerror(errno));
-        return 0;
-    }
-    return 1;
-}
-
-void clear_tcp_data(struct tcp_session *cur) {
-    struct segment *s = cur->forward;
-    while (s != NULL) {
-        struct segment *p = s;
-        s = s->next;
-        free(p->data);
-        free(p);
+    schedule(e, t);
+    if (f->deadline <= e->now) {
+        tcp_abort(e, t);
     }
 }
 
-int get_tcp_timeout(const struct tcp_session *t, int sessions, int maxsessions) {
-    int timeout;
-    if (t->state == TCP_LISTEN || t->state == TCP_SYN_RECV) {
-        timeout = TCP_INIT_TIMEOUT;
-    } else if (t->state == TCP_ESTABLISHED) {
-        timeout = TCP_IDLE_TIMEOUT;
-    } else {
-        timeout = TCP_CLOSE_TIMEOUT;
-    }
-
-    int scale = 100 - sessions * 100 / maxsessions;
-    timeout = timeout * scale / 100;
-
-    return timeout;
+static void tcp_release(struct flow *f) {
+    struct tcp_flow *t = (struct tcp_flow *) f;
+    bb_free(&t->up);
+    bb_free(&t->out);
+    bb_free(&t->down);
+    bb_free(&t->reply);
 }
 
-int check_tcp_session(const struct arguments *args, struct ng_session *s,
-                      int sessions, int maxsessions) {
-    time_t now = time(NULL);
+static const struct flow_ops tcp_ops = {tcp_event, tcp_deadline, tcp_release};
 
-    char source[INET6_ADDRSTRLEN + 1];
-    char dest[INET6_ADDRSTRLEN + 1];
-    if (s->tcp.version == 4) {
-        inet_ntop(AF_INET, &s->tcp.saddr.ip4, source, sizeof(source));
-        inet_ntop(AF_INET, &s->tcp.daddr.ip4, dest, sizeof(dest));
-    } else {
-        inet_ntop(AF_INET6, &s->tcp.saddr.ip6, source, sizeof(source));
-        inet_ntop(AF_INET6, &s->tcp.daddr.ip6, dest, sizeof(dest));
+// Segments from the application
+
+static void parse_syn_options(struct tcp_flow *t, const uint8_t *p, const uint8_t *end) {
+    size_t limit = TUN_MTU - ip_header_len(t->base.key.version) - TCP_HEADER_LEN;
+    t->mss = DEFAULT_MSS;
+    while (p < end && *p != OPT_END) {
+        if (*p == OPT_NOP) {
+            p++;
+            continue;
+        }
+        if (end - p < 2 || p[1] < 2 || p[1] > end - p) {
+            break;
+        }
+        if (p[0] == OPT_MSS && p[1] == 4 && get_be16(p + 2) > 0) {
+            t->mss = get_be16(p + 2);
+        } else if (p[0] == OPT_WINDOW_SCALE && p[1] == 3) {
+            t->scaling = true;
+            t->send_scale = p[2] <= 14 ? p[2] : 14;
+        }
+        p += p[1];
     }
+    if (t->mss > limit) {
+        t->mss = (uint16_t) limit;
+    }
+}
 
-    char session[250];
-    sprintf(session, "TCP socket from %s/%u to %s/%u %s socket %d",
-            source, ntohs(s->tcp.source), dest, ntohs(s->tcp.dest),
-            strstate(s->tcp.state), s->socket);
+static void tcp_open(struct engine *e, const struct flow_key *key, uint32_t seq, uint16_t window,
+                     const uint8_t *options, const uint8_t *options_end) {
+    struct tcp_flow *t = (struct tcp_flow *) flow_create(e, key, &tcp_ops, sizeof(*t));
+    if (t == NULL) {
+        return; // the application tries again
+    }
+    parse_syn_options(t, options, options_end);
+    t->irs = seq;
+    t->rcv_nxt = seq + 1;
+    t->snd_una = t->snd_nxt = arc4random();
+    t->snd_wnd = window;
+    t->via_proxy = key->dport != e->config.proxy_port && key->dport != PORT_DNS;
+    if (!open_socket(e, t)) {
+        tcp_abort(e, t);
+        return;
+    }
+    update_interest(e, t);
+    schedule(e, t);
+}
 
-    int timeout = get_tcp_timeout(&s->tcp, sessions, maxsessions);
+// Returns false when the segment should be ignored
+static bool process_ack(struct engine *e, struct tcp_flow *t, uint32_t ack, uint32_t window,
+                        bool pure_ack) {
+    // After going back, data that was sent earlier may still be acknowledged
+    uint32_t end = t->snd_una + (uint32_t) t->down.len +
+                   ((t->eof && !t->fin_acked) || !t->established ? 1 : 0);
+    if (seq_before(end, ack)) {
+        send_ack(e, t);
+        return false;
+    }
+    if (!t->established) {
+        if (ack != t->snd_nxt) {
+            return false;
+        }
+        t->established = true;
+        t->snd_una = ack;
+        t->snd_wnd = window;
+        t->timer = 0;
+        t->tries = 0;
+        return true;
+    }
+    if (seq_before(ack, t->snd_una)) {
+        return true;
+    }
+    uint32_t acked = ack - t->snd_una;
+    if (acked > 0) {
+        if (acked > t->down.len) {
+            acked = (uint32_t) t->down.len;
+            t->fin_sent = t->fin_acked = true;
+        }
+        if (seq_before(t->snd_nxt, ack)) {
+            t->snd_nxt = ack;
+        }
+        bb_drop(&t->down, acked);
+        t->snd_una = ack;
+        t->duplicate_acks = 0;
+        t->tries = 0;
+        t->timer = 0; // started again when there is more
+    } else if (window != t->snd_wnd) {
+        t->duplicate_acks = 0;
+        t->tries = 0;
+        t->timer = 0;
+    } else if (pure_ack && in_flight(t) > 0 && ++t->duplicate_acks == FAST_RETRANSMIT_ACKS) {
+        t->snd_wnd = window;
+        retransmit(e, t);
+    }
+    t->snd_wnd = window;
+    return true;
+}
 
-    // Check session timeout
-    if (s->tcp.state != TCP_CLOSING && s->tcp.state != TCP_CLOSE &&
-        s->tcp.time + timeout < now) {
-        if (s->tcp.state == TCP_LISTEN) {
-            s->tcp.state = TCP_CLOSING;
+// Returns false when out of memory
+static bool process_data(struct engine *e, struct tcp_flow *t, uint32_t seq, const uint8_t *data,
+                         size_t len, bool fin) {
+    if (len == 0 && !fin) {
+        if (seq_before(seq, t->rcv_nxt)) {
+            send_ack(e, t); // keep-alive
+        }
+        return true;
+    }
+    uint32_t known = t->rcv_nxt - seq; // part received earlier
+    if (seq_before(t->rcv_nxt, seq) || known > len || t->fin_received) {
+        send_ack(e, t); // a gap, or nothing new
+        return true;
+    }
+    data += known;
+    len -= known;
+    size_t space = receive_space(t);
+    if (len > space) {
+        len = space;
+        fin = false;
+    }
+    if (!bb_append(&t->up, data, len)) {
+        return false;
+    }
+    t->rcv_nxt += (uint32_t) len;
+    if (fin) {
+        t->rcv_nxt++;
+        t->fin_received = true;
+    }
+    if (!pump_up(e, t)) {
+        return false;
+    }
+    send_ack(e, t);
+    return true;
+}
+
+void tcp_input(struct engine *e, struct packet *p) {
+    if (p->len < TCP_HEADER_LEN) {
+        return;
+    }
+    const uint8_t *tcp = p->body;
+    size_t header = (size_t) (tcp[12] >> 4) * 4;
+    if (header < TCP_HEADER_LEN || header > p->len) {
+        return;
+    }
+    p->key.sport = get_be16(tcp);
+    p->key.dport = get_be16(tcp + 2);
+    uint32_t seq = get_be32(tcp + 4);
+    uint32_t ack = get_be32(tcp + 8);
+    uint8_t flags = tcp[13];
+    uint16_t window = get_be16(tcp + 14);
+    size_t len = p->len - header;
+
+    struct tcp_flow *t = (struct tcp_flow *) flow_find(e, &p->key);
+    if (t != NULL && (flags & FLAG_SYN) && seq != t->irs) {
+        flow_close(e, &t->base); // the application uses the port for a new connection
+        t = NULL;
+    }
+    if (t == NULL) {
+        if ((flags & (FLAG_SYN | FLAG_ACK | FLAG_RST | FLAG_FIN)) == FLAG_SYN) {
+            tcp_open(e, &p->key, seq, window, tcp + TCP_HEADER_LEN, tcp + header);
         } else {
-            write_rst(args, &s->tcp);
+            refuse(e, &p->key, seq, ack, flags, len);
         }
+        return;
     }
 
-    // Check closing sessions
-    if (s->tcp.state == TCP_CLOSING) {
-        // eof closes socket
-        if (s->socket >= 0) {
-            if (close(s->socket)) {
-                log_android(ANDROID_LOG_ERROR, "%s close error %d: %s",
-                            session, errno, strerror(errno));
-            } else {
-                log_android(ANDROID_LOG_WARN, "%s close", session);
-            }
-            s->socket = -1;
+    // The peer is the local kernel: there is no need to be suspicious about a RST
+    if (flags & FLAG_RST) {
+        flow_close(e, &t->base);
+        return;
+    }
+    t->base.last_active = e->now;
+    if (flags & FLAG_SYN) {
+        if (t->syn_sent && !t->established) {
+            send_syn_ack(e, t);
         }
-
-        s->tcp.time = time(NULL);
-        s->tcp.state = TCP_CLOSE;
+        return;
     }
-
-    if ((s->tcp.state == TCP_CLOSING || s->tcp.state == TCP_CLOSE) &&
-        (s->tcp.sent || s->tcp.received)) {
-        s->tcp.sent = 0;
-        s->tcp.received = 0;
+    if (!(flags & FLAG_ACK) || !t->syn_sent) {
+        return;
     }
-
-    // Cleanup lingering sessions
-    if (s->tcp.state == TCP_CLOSE && s->tcp.time + TCP_KEEP_TIMEOUT < now)
-        return 1;
-
-    return 0;
-}
-
-int monitor_tcp_session(const struct arguments *args, struct ng_session *s, int epoll_fd) {
-    int recheck = 0;
-    unsigned int events = EPOLLERR;
-
-    if (s->tcp.state == TCP_LISTEN) {
-
-        // Wait for the proxy reply, otherwise check for connected = writable
-        if (s->tcp.connect_sent == TCP_CONNECT_SENT) {
-            events = events | EPOLLIN;
-        } else {
-            events = events | EPOLLOUT;
-        }
-    } else if (s->tcp.state == TCP_ESTABLISHED || s->tcp.state == TCP_CLOSE_WAIT) {
-
-        // Check for incoming data
-        if (get_send_window(&s->tcp) > 0) {
-            events = events | EPOLLIN;
-        } else {
-            recheck = 1;
-
-            long long ms = get_ms();
-            if (ms - s->tcp.last_keep_alive > EPOLL_MIN_CHECK) {
-                s->tcp.last_keep_alive = ms;
-                log_android(ANDROID_LOG_WARN, "Sending keep alive to update send window");
-                s->tcp.remote_seq--;
-                write_ack(args, &s->tcp);
-                s->tcp.remote_seq++;
-            }
-        }
-
-        // Check for outgoing data
-        if (s->tcp.forward != NULL) {
-            uint32_t buffer_size = (uint32_t) get_receive_buffer(s);
-            if (s->tcp.forward->seq + s->tcp.forward->sent == s->tcp.remote_seq &&
-                s->tcp.forward->len - s->tcp.forward->sent < buffer_size) {
-                events = events | EPOLLOUT;
-            } else {
-                recheck = 1;
-            }
-        }
+    if (!process_ack(e, t, ack, (uint32_t) window << t->send_scale, len == 0 && !(flags & FLAG_FIN))) {
+        return;
     }
-
-    if (events != s->ev.events) {
-        s->ev.events = events;
-        if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, s->socket, &s->ev)) {
-            s->tcp.state = TCP_CLOSING;
-            log_android(ANDROID_LOG_ERROR, "epoll mod tcp error %d: %s", errno, strerror(errno));
-        } else {
-            log_android(ANDROID_LOG_DEBUG, "epoll mod tcp socket %d in %d out %d",
-                        s->socket, (events & EPOLLIN) != 0, (events & EPOLLOUT) != 0);
-        }
-    }
-
-    return recheck;
-}
-
-uint32_t get_send_window(const struct tcp_session *cur) {
-    uint32_t behind = (compare_u32(cur->acked, cur->local_seq) <= 0
-                       ? cur->local_seq - cur->acked : cur->acked);
-    uint32_t window = (behind < cur->send_window ? cur->send_window - behind : 0);
-    return window;
-}
-
-int get_receive_buffer(const struct ng_session *cur) {
-    if (cur->socket < 0) {
-        return 0;
-    }
-
-    // Get send buffer size
-    // /proc/sys/net/core/wmem_default
-    int sendbuf = 0;
-    int sendbufsize = sizeof(sendbuf);
-    if (getsockopt(cur->socket, SOL_SOCKET, SO_SNDBUF, &sendbuf, &sendbufsize) < 0) {
-        log_android(ANDROID_LOG_WARN, "getsockopt SO_RCVBUF %d: %s", errno, strerror(errno));
-    }
-
-    if (sendbuf == 0) {
-        sendbuf = 16384; // Safe default
-    }
-
-    // Get unsent data size
-    int unsent = 0;
-    if (ioctl(cur->socket, SIOCOUTQ, &unsent)) {
-        log_android(ANDROID_LOG_WARN, "ioctl SIOCOUTQ %d: %s", errno, strerror(errno));
-    }
-
-    return (unsent < sendbuf / 2 ? sendbuf / 2 - unsent : 0);
-}
-
-uint32_t get_receive_window(const struct ng_session *cur) {
-    // Get data to forward size
-    uint32_t toforward = 0;
-    struct segment *q = cur->tcp.forward;
-    while (q != NULL) {
-        toforward += (q->len - q->sent);
-        q = q->next;
-    }
-
-    uint32_t window = (uint32_t) get_receive_buffer(cur);
-
-    uint32_t max = ((uint32_t) 0xFFFF) << cur->tcp.recv_scale;
-    if (window > max) {
-        window = max;
-    }
-
-    window = (toforward < window ? window - toforward : 0);
-    if ((window >> cur->tcp.recv_scale) == 0) {
-        window = 0;
-    }
-
-    return window;
-}
-
-void check_tcp_socket(const struct arguments *args,
-                      const struct epoll_event *ev,
-                      const int epoll_fd) {
-    struct ng_session *s = (struct ng_session *) ev->data.ptr;
-
-    int oldstate = s->tcp.state;
-    uint32_t oldlocal = s->tcp.local_seq;
-    uint32_t oldremote = s->tcp.remote_seq;
-
-    char source[INET6_ADDRSTRLEN + 1];
-    char dest[INET6_ADDRSTRLEN + 1];
-    if (s->tcp.version == 4) {
-        inet_ntop(AF_INET, &s->tcp.saddr.ip4, source, sizeof(source));
-        inet_ntop(AF_INET, &s->tcp.daddr.ip4, dest, sizeof(dest));
-    } else {
-        inet_ntop(AF_INET6, &s->tcp.saddr.ip6, source, sizeof(source));
-        inet_ntop(AF_INET6, &s->tcp.daddr.ip6, dest, sizeof(dest));
-    }
-    char session[250];
-    sprintf(session, "TCP socket from %s/%u to %s/%u %s loc %u rem %u",
-            source, ntohs(s->tcp.source), dest, ntohs(s->tcp.dest),
-            strstate(s->tcp.state),
-            s->tcp.local_seq - s->tcp.local_start,
-            s->tcp.remote_seq - s->tcp.remote_start);
-
-    // Check socket error
-    if (ev->events & EPOLLERR) {
-        s->tcp.time = time(NULL);
-
-        int serr = 0;
-        socklen_t optlen = sizeof(int);
-        int err = getsockopt(s->socket, SOL_SOCKET, SO_ERROR, &serr, &optlen);
-        if (err < 0) {
-            log_android(ANDROID_LOG_ERROR, "%s getsockopt error %d: %s",
-                        session, errno, strerror(errno));
-        } else if (serr) {
-            log_android(ANDROID_LOG_ERROR, "%s SO_ERROR %d: %s",
-                        session, serr, strerror(serr));
-        }
-
-        write_rst(args, &s->tcp);
-
-        // Connection refused
-        if (0) {
-            if (err >= 0 && (serr == ECONNREFUSED || serr == EHOSTUNREACH)) {
-                struct icmp icmp;
-                memset(&icmp, 0, sizeof(struct icmp));
-                icmp.icmp_type = ICMP_UNREACH;
-                if (serr == ECONNREFUSED) {
-                    icmp.icmp_code = ICMP_UNREACH_PORT;
-                } else {
-                    icmp.icmp_code = ICMP_UNREACH_HOST;
-                }
-                icmp.icmp_cksum = 0;
-                icmp.icmp_cksum = ~calc_checksum(0, &icmp, 4);
-
-                struct icmp_session sicmp;
-                memset(&sicmp, 0, sizeof(struct icmp_session));
-                sicmp.version = s->tcp.version;
-                if (s->tcp.version == 4) {
-                    sicmp.saddr.ip4 = (__be32) s->tcp.saddr.ip4;
-                    sicmp.daddr.ip4 = (__be32) s->tcp.daddr.ip4;
-                } else {
-                    memcpy(&sicmp.saddr.ip6, &s->tcp.saddr.ip6, 16);
-                    memcpy(&sicmp.daddr.ip6, &s->tcp.daddr.ip6, 16);
-                }
-                write_icmp(args, &sicmp, &icmp, 8);
-            }
-        }
-    } else {
-        // Assume socket okay
-        if (s->tcp.state == TCP_LISTEN) {
-            // Check socket connect
-            if (ev->events & EPOLLIN) {
-                uint8_t buffer[4096];
-                // Peek only, so that data sent by the server right after
-                // the proxy reply is not consumed together with the reply
-                ssize_t bytes = recv(s->socket, buffer, sizeof(buffer) - 1, MSG_PEEK);
-                if (bytes <= 0) {
-                    log_android(ANDROID_LOG_ERROR, "%s recv error %d: %s",
-                                session, errno, strerror(errno));
-                    write_rst(args, &s->tcp);
-                } else if (args->proxyType == PROXY_TYPE_SOCKS4) {
-                    int rlen = parse_socks4_reply(buffer, (size_t) bytes);
-                    if (rlen > 0 && consume_reply(s->socket, rlen)) {
-                        s->tcp.connect_sent = TCP_CONNECT_ESTABLISHED;
-                        s->tcp.state = TCP_SYN_RECV;
-                    } else if (rlen != 0) {
-                        log_android(ANDROID_LOG_ERROR, "%s SOCKS4 connect failed %d",
-                                    session, bytes >= 2 ? buffer[1] : -1);
-                        write_rst(args, &s->tcp);
-                    }
-                } else if (args->proxyType == PROXY_TYPE_SOCKS5) {
-                    if (s->tcp.socks5_state == SOCKS5_STATE_GREETING) {
-                        if (bytes < 2) {
-                            // Wait for the complete reply
-                        } else if (buffer[0] == 0x05 && buffer[1] == 0x00 &&
-                                   consume_reply(s->socket, 2)) {
-                            if (send_socks5_connect(&s->tcp, s->socket) < 0) {
-                                log_android(ANDROID_LOG_ERROR,
-                                            "%s SOCKS5 connect send error %d: %s",
-                                            session, errno, strerror(errno));
-                                write_rst(args, &s->tcp);
-                            } else {
-                                s->tcp.socks5_state = SOCKS5_STATE_CONNECT;
-                            }
-                        } else if (buffer[0] == 0x05 && buffer[1] == 0x02 && auth_enabled() &&
-                                   consume_reply(s->socket, 2)) {
-                            // RFC 1929 username/password authentication
-                            uint8_t request[600];
-                            int reqlen = auth_build_socks5_request(request, sizeof(request));
-                            if (reqlen < 0 ||
-                                send(s->socket, request, (size_t) reqlen, MSG_NOSIGNAL) != reqlen) {
-                                log_android(ANDROID_LOG_ERROR,
-                                            "%s SOCKS5 auth send error %d: %s",
-                                            session, errno, strerror(errno));
-                                write_rst(args, &s->tcp);
-                            } else {
-                                s->tcp.socks5_state = SOCKS5_STATE_AUTH;
-                            }
-                        } else {
-                            log_android(ANDROID_LOG_ERROR, "%s SOCKS5 greeting failed method %d",
-                                        session, buffer[1]);
-                            write_rst(args, &s->tcp);
-                        }
-                    } else if (s->tcp.socks5_state == SOCKS5_STATE_AUTH) {
-                        if (bytes < 2) {
-                            // Wait for the complete reply
-                        } else if (buffer[1] == 0x00 && consume_reply(s->socket, 2)) {
-                            if (send_socks5_connect(&s->tcp, s->socket) < 0) {
-                                log_android(ANDROID_LOG_ERROR,
-                                            "%s SOCKS5 connect send error %d: %s",
-                                            session, errno, strerror(errno));
-                                write_rst(args, &s->tcp);
-                            } else {
-                                s->tcp.socks5_state = SOCKS5_STATE_CONNECT;
-                            }
-                        } else {
-                            log_android(ANDROID_LOG_ERROR,
-                                        "%s SOCKS5 authentication failed %d", session, buffer[1]);
-                            write_rst(args, &s->tcp);
-                        }
-                    } else if (s->tcp.socks5_state == SOCKS5_STATE_CONNECT) {
-                        int rlen = parse_socks5_reply(buffer, (size_t) bytes);
-                        if (rlen > 0 && consume_reply(s->socket, rlen)) {
-                            s->tcp.connect_sent = TCP_CONNECT_ESTABLISHED;
-                            s->tcp.state = TCP_SYN_RECV;
-                        } else if (rlen != 0) {
-                            log_android(ANDROID_LOG_ERROR, "%s SOCKS5 connect failed %d",
-                                        session, bytes >= 2 ? buffer[1] : -1);
-                            write_rst(args, &s->tcp);
-                        }
-                    }
-                } else {
-                    if (s->tcp.connect_sent == TCP_CONNECT_SENT) {
-                        buffer[bytes] = '\0';
-                        int hlen = http_header_length(buffer, (size_t) bytes);
-                        if (hlen == 0 && (size_t) bytes < sizeof(buffer) - 1) {
-                            // Wait for the complete reply header
-                        } else {
-                            if (hlen == 0) hlen = (int) bytes;
-                            int status = http_status_code(buffer, (size_t) bytes);
-                            if (status == 200 && consume_reply(s->socket, hlen)) {
-                                s->tcp.connect_sent = TCP_CONNECT_ESTABLISHED;
-                                s->tcp.state = TCP_SYN_RECV;
-                            } else if (status == 407 &&
-                                       retry_proxy_auth(args, s, buffer, (size_t) hlen, epoll_fd)) {
-                                log_android(ANDROID_LOG_WARN, "%s HTTP CONNECT auth retry %d",
-                                            session, s->tcp.auth_retry);
-                            } else {
-                                log_android(ANDROID_LOG_ERROR, "%s HTTP CONNECT failed: %s",
-                                            session, buffer);
-                                write_rst(args, &s->tcp);
-                            }
-                        }
-                    } else {
-                        write_rst(args, &s->tcp);
-                    }
-                }
-            } else if (s->tcp.connect_sent == TCP_CONNECT_RETRY) {
-                // Reconnected to the proxy, send CONNECT again with the credentials
-                if (send_http_connect(&s->tcp, s->socket) < 0) {
-                    log_android(ANDROID_LOG_ERROR, "%s HTTP CONNECT send error %d: %s",
-                                session, errno, strerror(errno));
-                    write_rst(args, &s->tcp);
-                } else {
-                    s->tcp.connect_sent = TCP_CONNECT_SENT;
-                }
-            } else {
-                s->tcp.remote_seq++; // remote SYN
-                if (write_syn_ack(args, &s->tcp) >= 0) {
-                    s->tcp.time = time(NULL);
-                    s->tcp.local_seq++; // local SYN
-                    s->tcp.state = TCP_SYN_RECV;
-                }
-            }
-        } else {
-            // Always forward data
-            int fwd = 0;
-            if (ev->events & EPOLLOUT) {
-                // Forward data
-                uint32_t buffer_size = (uint32_t) get_receive_buffer(s);
-                while (s->tcp.forward != NULL &&
-                       s->tcp.forward->seq + s->tcp.forward->sent == s->tcp.remote_seq &&
-                       s->tcp.forward->len - s->tcp.forward->sent < buffer_size) {
-                    log_android(ANDROID_LOG_DEBUG, "%s fwd %u...%u sent %u",
-                                session,
-                                s->tcp.forward->seq - s->tcp.remote_start,
-                                s->tcp.forward->seq + s->tcp.forward->len - s->tcp.remote_start,
-                                s->tcp.forward->sent);
-
-                    uint8_t *data = s->tcp.forward->data + s->tcp.forward->sent;
-                    size_t len = s->tcp.forward->len - s->tcp.forward->sent;
-                    size_t newlen = len;
-                    uint8_t *new_data = 0;
-                    // Decide per segment: the request may be followed by body segments
-                    // or ACKs that are received before it is forwarded
-                    if (s->tcp.http_plain && s->tcp.forward->sent == 0 &&
-                        is_http_payload(data, len)) {
-                        new_data = patch_http_url(data, &newlen);
-                        if (new_data) {
-                            data = new_data;
-                        }
-                    }
-                    ssize_t sent = send(s->socket,
-                                        data,
-                                        newlen,
-                                        (unsigned int) (MSG_NOSIGNAL | (s->tcp.forward->psh
-                                                                        ? 0
-                                                                        : MSG_MORE)));
-                    if (sent > len) {
-                        sent = len;
-                    }
-
-                    if (sent < 0) {
-                        log_android(ANDROID_LOG_ERROR, "%s send error %d: %s",
-                                    session, errno, strerror(errno));
-                        if (errno == EINTR || errno == EAGAIN) {
-                            // Retry later
-                            break;
-                        } else {
-                            write_rst(args, &s->tcp);
-                            break;
-                        }
-                    } else {
-                        fwd = 1;
-                        buffer_size -= sent;
-                        s->tcp.sent += sent;
-                        s->tcp.forward->sent += sent;
-                        s->tcp.remote_seq = s->tcp.forward->seq + s->tcp.forward->sent;
-
-                        if (s->tcp.forward->len == s->tcp.forward->sent) {
-                            struct segment *p = s->tcp.forward;
-                            s->tcp.forward = s->tcp.forward->next;
-                            free(p->data);
-                            free(p);
-                        } else {
-                            log_android(ANDROID_LOG_WARN,
-                                        "%s partial send %u/%u",
-                                        session, s->tcp.forward->sent, s->tcp.forward->len);
-                            break;
-                        }
-                    }
-                }
-
-                // Log data buffered
-                struct segment *seg = s->tcp.forward;
-                while (seg != NULL) {
-                    log_android(ANDROID_LOG_WARN, "%s queued %u...%u sent %u",
-                                session,
-                                seg->seq - s->tcp.remote_start,
-                                seg->seq + seg->len - s->tcp.remote_start,
-                                seg->sent);
-                    seg = seg->next;
-                }
-            }
-
-            // Get receive window
-            uint32_t window = get_receive_window(s);
-            uint32_t prev = s->tcp.recv_window;
-            s->tcp.recv_window = window;
-            if ((prev == 0 && window > 0) || (prev > 0 && window == 0)) {
-                log_android(ANDROID_LOG_WARN, "%s recv window %u > %u",
-                            session, prev, window);
-            }
-
-            // Acknowledge forwarded data
-            if (fwd || (prev == 0 && window > 0)) {
-                if (fwd && s->tcp.forward == NULL && s->tcp.state == TCP_CLOSE_WAIT) {
-                    log_android(ANDROID_LOG_WARN, "%s confirm FIN", session);
-                    s->tcp.remote_seq++; // remote FIN
-                }
-                if (write_ack(args, &s->tcp) >= 0) {
-                    s->tcp.time = time(NULL);
-                }
-            }
-
-            if (s->tcp.state == TCP_ESTABLISHED || s->tcp.state == TCP_CLOSE_WAIT) {
-                // Check socket read
-                // Send window can be changed in the mean time
-
-                uint32_t send_window = get_send_window(&s->tcp);
-                if ((ev->events & EPOLLIN) && send_window > 0) {
-                    s->tcp.time = time(NULL);
-
-                    uint32_t buffer_size = (send_window > s->tcp.mss
-                                            ? s->tcp.mss : send_window);
-                    uint8_t *buffer = malloc(buffer_size);
-                    ssize_t bytes = recv(s->socket, buffer, (size_t) buffer_size, 0);
-                    if (bytes < 0) {
-                        // Socket error
-                        log_android(ANDROID_LOG_ERROR, "%s recv error %d: %s",
-                                    session, errno, strerror(errno));
-
-                        if (errno != EINTR && errno != EAGAIN) {
-                            write_rst(args, &s->tcp);
-                        }
-                    } else if (bytes == 0) {
-                        log_android(ANDROID_LOG_WARN, "%s recv eof", session);
-
-                        if (s->tcp.forward == NULL) {
-                            if (write_fin_ack(args, &s->tcp) >= 0) {
-                                log_android(ANDROID_LOG_WARN, "%s FIN sent", session);
-                                s->tcp.local_seq++; // local FIN
-                            }
-
-                            if (s->tcp.state == TCP_ESTABLISHED) {
-                                s->tcp.state = TCP_FIN_WAIT1;
-                            } else if (s->tcp.state == TCP_CLOSE_WAIT) {
-                                s->tcp.state = TCP_LAST_ACK;
-                            } else {
-                                log_android(ANDROID_LOG_ERROR, "%s invalid close", session);
-                            }
-                        } else {
-                            // There was still data to send
-                            log_android(ANDROID_LOG_ERROR, "%s close with queue", session);
-                            write_rst(args, &s->tcp);
-                        }
-
-                        if (close(s->socket)) {
-                            log_android(ANDROID_LOG_ERROR, "%s close error %d: %s",
-                                        session, errno, strerror(errno));
-                        }
-                        s->socket = -1;
-
-                    } else {
-                        // Socket read data
-                        log_android(ANDROID_LOG_DEBUG, "%s recv bytes %d", session, bytes);
-                        s->tcp.received += bytes;
-
-                        // Proxy rejected a plain HTTP request: remember the challenge
-                        // so that the following requests are authenticated
-                        if (s->tcp.http_plain && auth_enabled() &&
-                            http_status_code(buffer, (size_t) bytes) == 407) {
-                            int hlen = http_header_length(buffer, (size_t) bytes);
-                            auth_parse_challenge((const char *) buffer,
-                                                 hlen > 0 ? (size_t) hlen : (size_t) bytes, NULL);
-                        }
-
-                        // Forward to tun
-                        if (write_data(args, &s->tcp, buffer, (size_t) bytes) >= 0) {
-                            s->tcp.local_seq += bytes;
-                        }
-                    }
-                    free(buffer);
-                }
-            }
-        }
-    }
-
-    if (s->tcp.state != oldstate || s->tcp.local_seq != oldlocal ||
-        s->tcp.remote_seq != oldremote)
-        log_android(ANDROID_LOG_DEBUG, "%s new state", session);
-}
-
-//#define DNS_LOOKUPS 1
-//#define USELESS_DNS_LOOKUPS 1
-static void lookup_hostname(struct sockaddr_in *addr, char *hostname, int hostlen, int needed) {
-#ifdef DNS_LOOKUPS
-    struct hostent	*host;
-
-    if (needed)
-    {
-        if ((host = gethostbyaddr((char *)&addr->sin_addr,
-                                  sizeof(addr->sin_addr), AF_INET)) != NULL) {
-            strncpy(hostname, host->h_name, hostlen);
-            hostname[hostlen - 1] = '\0';
-        }  else {
-            strncpy(hostname, inet_ntoa(addr->sin_addr), hostlen);
-            hostname[hostlen - 1] = '\0';
-        }
-    } else{
-# ifdef USELESS_DNS_LOOKUPS
-        if ((host = gethostbyaddr((char *)&addr->sin_addr,
-                                  sizeof(addr->sin_addr), AF_INET)) != NULL) {
-            strncpy(hostname, host->h_name, hostlen);
-            hostname[hostlen - 1] = '\0';
-        } else {
-            strncpy(hostname, inet_ntoa(addr->sin_addr), hostlen);
-            hostname[hostlen - 1] = '\0';
-        }
-# else
-        strncpy(hostname, inet_ntoa(addr->sin_addr), hostlen);
-        hostname[hostlen - 1] = '\0';
-# endif
-    }
-#else
-    strncpy(hostname, inet_ntoa(addr->sin_addr), hostlen);
-    hostname[hostlen - 1] = '\0';
-#endif
-}
-
-
-jboolean handle_tcp(const struct arguments *args,
-                    const uint8_t *pkt, size_t length,
-                    const uint8_t *payload,
-                    int uid,
-                    const int epoll_fd) {
-
-    // Get headers
-    const uint8_t version = (*pkt) >> 4;
-    const struct iphdr *ip4 = (struct iphdr *) pkt;
-    const struct ip6_hdr *ip6 = (struct ip6_hdr *) pkt;
-    const struct tcphdr *tcphdr = (struct tcphdr *) payload;
-    const uint8_t tcpoptlen = (uint8_t) ((tcphdr->doff - 5) * 4);
-    const uint8_t *tcpoptions = payload + sizeof(struct tcphdr);
-    const uint8_t *data = payload + sizeof(struct tcphdr) + tcpoptlen;
-    const uint16_t datalen = (const uint16_t) (length - (data - pkt));
-
-    char hostname[512] = "";
-    parse_tls_header((const char *) data, datalen, hostname);
-    int len = strlen(hostname);
-
-
-    int rport = htons(tcphdr->dest);
-
-    struct allowed redirect;
-    strcpy(redirect.raddr, args->proxyIp);
-    redirect.rport = args->proxyPort;
-
-    // Search session
-    struct ng_session *cur = ng_session;
-    while (cur != NULL &&
-           !(cur->protocol == IPPROTO_TCP &&
-             cur->tcp.version == version &&
-             cur->tcp.source == tcphdr->source && cur->tcp.dest == tcphdr->dest &&
-             (version == 4 ? cur->tcp.saddr.ip4 == ip4->saddr &&
-                             cur->tcp.daddr.ip4 == ip4->daddr
-                           : memcmp(&cur->tcp.saddr.ip6, &ip6->ip6_src, 16) == 0 &&
-                             memcmp(&cur->tcp.daddr.ip6, &ip6->ip6_dst, 16) == 0))) {
-        cur = cur->next;
-    }
-
-
-    // Prepare logging
-    char source[INET6_ADDRSTRLEN + 1];
-    char dest[INET6_ADDRSTRLEN + 1];
-    if (version == 4) {
-        inet_ntop(AF_INET, &ip4->saddr, source, sizeof(source));
-        inet_ntop(AF_INET, &ip4->daddr, dest, sizeof(dest));
-    } else {
-        inet_ntop(AF_INET6, &ip6->ip6_src, source, sizeof(source));
-        inet_ntop(AF_INET6, &ip6->ip6_dst, dest, sizeof(dest));
-    }
-
-    char flags[10];
-    int flen = 0;
-    if (tcphdr->syn)
-        flags[flen++] = 'S';
-    if (tcphdr->ack)
-        flags[flen++] = 'A';
-    if (tcphdr->psh)
-        flags[flen++] = 'P';
-    if (tcphdr->fin)
-        flags[flen++] = 'F';
-    if (tcphdr->rst)
-        flags[flen++] = 'R';
-    if (tcphdr->urg)
-        flags[flen++] = 'U';
-    flags[flen] = 0;
-
-    char packet[250];
-    sprintf(packet,
-            "TCP %s %s/%u > %s/%u seq %u ack %u data %u win %u uid %d",
-            flags,
-            source, ntohs(tcphdr->source),
-            dest, ntohs(tcphdr->dest),
-            ntohl(tcphdr->seq) - (cur == NULL ? 0 : cur->tcp.remote_start),
-            tcphdr->ack ? ntohl(tcphdr->ack_seq) - (cur == NULL ? 0 : cur->tcp.local_start) : 0,
-            datalen, ntohs(tcphdr->window), uid);
-    log_android(tcphdr->urg ? ANDROID_LOG_WARN : ANDROID_LOG_DEBUG, packet);
-
-
-    // Drop URG data
-    if (tcphdr->urg)
-        goto free;
-
-    // Check session
-    if (cur == NULL) {
-        if (tcphdr->syn) {
-            // Decode options
-            // http://www.iana.org/assignments/tcp-parameters/tcp-parameters.xhtml#tcp-parameters-1
-            uint16_t mss = get_default_mss(version);
-            uint8_t ws = 0;
-            int optlen = tcpoptlen;
-            const uint8_t *options = tcpoptions;
-            while (optlen > 0) {
-                uint8_t kind = *options;
-                uint8_t len = *(options + 1);
-                if (kind == 0) {    // End of options list
-                    break;
-                }
-                if (kind == 2 && len == 4) {
-                    mss = ntohs(*((uint16_t *) (options + 2)));
-                } else if (kind == 3 && len == 3) {
-                    ws = *(options + 2);
-                }
-
-                if (kind == 1) {
-                    optlen--;
-                    options++;
-                } else {
-                    optlen -= len;
-                    options += len;
-                }
-            }
-
-            log_android(ANDROID_LOG_WARN, "%s new session mss %u ws %u window %u",
-                        packet, mss, ws, ntohs(tcphdr->window) << ws);
-
-            // Register session
-            struct ng_session *s = malloc(sizeof(struct ng_session));
-            s->protocol = IPPROTO_TCP;
-
-            s->tcp.time = time(NULL);
-            s->tcp.uid = uid;
-            s->tcp.version = version;
-            s->tcp.mss = mss;
-            s->tcp.recv_scale = ws;
-            s->tcp.send_scale = ws;
-            s->tcp.send_window = ((uint32_t) ntohs(tcphdr->window)) << s->tcp.send_scale;
-            s->tcp.remote_seq = ntohl(tcphdr->seq); // ISN remote
-            s->tcp.local_seq = (uint32_t) rand(); // ISN local
-            s->tcp.remote_start = s->tcp.remote_seq;
-            s->tcp.local_start = s->tcp.local_seq;
-            s->tcp.acked = 0;
-            s->tcp.last_keep_alive = 0;
-            s->tcp.sent = 0;
-            s->tcp.received = 0;
-            s->tcp.connect_sent = TCP_CONNECT_NOT_SENT;
-            s->tcp.is_http = 0;
-            s->tcp.is_tls = 0;
-            s->tcp.hostname[0] = 0;
-            s->tcp.socks5_state = 0;
-            s->tcp.auth_retry = 0;
-            s->tcp.http_plain = 0;
-
-            if (version == 4) {
-                s->tcp.saddr.ip4 = (__be32) ip4->saddr;
-                s->tcp.daddr.ip4 = (__be32) ip4->daddr;
-            } else {
-                memcpy(&s->tcp.saddr.ip6, &ip6->ip6_src, 16);
-                memcpy(&s->tcp.daddr.ip6, &ip6->ip6_dst, 16);
-            }
-
-            s->tcp.source = tcphdr->source;
-            s->tcp.dest = tcphdr->dest;
-            s->tcp.state = TCP_LISTEN;
-            //  s->tcp.socks5 = SOCKS5_NONE;
-            s->tcp.forward = NULL;
-            s->next = NULL;
-
-            if (datalen) {
-                log_android(ANDROID_LOG_WARN, "%s SYN data", packet);
-                s->tcp.forward = malloc(sizeof(struct segment));
-                s->tcp.forward->seq = s->tcp.remote_seq;
-                s->tcp.forward->len = datalen;
-                s->tcp.forward->sent = 0;
-                s->tcp.forward->psh = tcphdr->psh;
-
-                s->tcp.forward->data = malloc(datalen);
-                memcpy(s->tcp.forward->data, data, datalen);
-                s->tcp.forward->next = NULL;
-            }
-
-            // Open socket
-            s->socket = open_tcp_socket(args, &s->tcp, &redirect);
-            if (s->socket < 0) {
-                // Remote might retry
-                clear_tcp_data(&s->tcp);
-                free(s);
-                goto free;
-            }
-
-            s->tcp.recv_window = get_receive_window(s);
-
-            log_android(ANDROID_LOG_DEBUG, "TCP socket %d lport %d",
-                        s->socket, get_local_port(s->socket));
-
-            // Monitor events
-            memset(&s->ev, 0, sizeof(struct epoll_event));
-            s->ev.events = EPOLLOUT | EPOLLERR;
-            s->ev.data.ptr = s;
-            if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, s->socket, &s->ev))
-                log_android(ANDROID_LOG_ERROR, "epoll add tcp error %d: %s",
-                            errno, strerror(errno));
-
-            s->next = ng_session;
-            ng_session = s;
-        } else {
-            log_android(ANDROID_LOG_WARN, "%s unknown session", packet);
-
-            struct tcp_session rst;
-            memset(&rst, 0, sizeof(struct tcp_session));
-            rst.version = 4;
-            rst.local_seq = ntohl(tcphdr->ack_seq);
-            rst.remote_seq = ntohl(tcphdr->seq) + datalen + (tcphdr->syn || tcphdr->fin ? 1 : 0);
-
-            if (version == 4) {
-                rst.saddr.ip4 = (__be32) ip4->saddr;
-                rst.daddr.ip4 = (__be32) ip4->daddr;
-            } else {
-                memcpy(&rst.saddr.ip6, &ip6->ip6_src, 16);
-                memcpy(&rst.daddr.ip6, &ip6->ip6_dst, 16);
-            }
-
-            rst.source = tcphdr->source;
-            rst.dest = tcphdr->dest;
-
-            write_rst(args, &rst);
-            goto free;
-        }
-    } else {
-        int rport = htons(cur->tcp.dest);
-        int is_tls = (len > 0) || (datalen > 0 && data[0] == 0x16);
-        int is_http = is_http_payload(data, datalen);
-        cur->tcp.is_http = is_http;
-        cur->tcp.is_tls = is_tls;
-
-        if (should_redirect(args, rport)) {
-            if (len > 0) {
-                strcpy(cur->tcp.hostname, hostname);
-            } else if (cur->tcp.hostname[0] == 0) {
-                if (cur->tcp.version == 4) {
-                    struct sockaddr_in addr4;
-                    addr4.sin_family = AF_INET;
-                    addr4.sin_addr.s_addr = (__be32) cur->tcp.daddr.ip4;
-                    addr4.sin_port = cur->tcp.dest;
-                    lookup_hostname(&addr4, hostname, 512, 1);
-                } else {
-                    inet_ntop(AF_INET6, &cur->tcp.daddr.ip6, hostname, sizeof(hostname));
-                }
-                len = strlen(hostname);
-                if (len > 0) {
-                    strcpy(cur->tcp.hostname, hostname);
-                }
-            }
-
-            if (cur->tcp.connect_sent == TCP_CONNECT_NOT_SENT && datalen > 0) {
-                if (args->proxyType == PROXY_TYPE_SOCKS4) {
-                    uint8_t request[300];
-                    int reqlen = build_socks4_request(&cur->tcp, request, sizeof(request));
-                    if (reqlen < 0) {
-                        log_android(ANDROID_LOG_ERROR, "%s SOCKS4 unsupported destination %s",
-                                    packet, cur->tcp.hostname);
-                        write_rst(args, &cur->tcp);
-                    } else if (send(cur->socket, request, (size_t) reqlen, MSG_NOSIGNAL) != reqlen) {
-                        log_android(ANDROID_LOG_ERROR, "%s SOCKS4 connect send error %d: %s",
-                                    packet, errno, strerror(errno));
-                        write_rst(args, &cur->tcp);
-                    } else {
-                        cur->tcp.connect_sent = TCP_CONNECT_SENT;
-                        cur->tcp.state = TCP_LISTEN;
-                    }
-                } else if (args->proxyType == PROXY_TYPE_SOCKS5) {
-                    // Offer username/password authentication (0x02) when configured
-                    uint8_t greeting[] = {0x05, 0x02, 0x00, 0x02};
-                    size_t greeting_len = auth_enabled() ? 4 : 3;
-                    if (!auth_enabled()) greeting[1] = 0x01;
-                    ssize_t sent = send(cur->socket, greeting, greeting_len, MSG_NOSIGNAL);
-                    if (sent < 0) {
-                        log_android(ANDROID_LOG_ERROR, "%s SOCKS5 greeting send error %d: %s",
-                                    packet, errno, strerror(errno));
-                        write_rst(args, &cur->tcp);
-                    } else {
-                        cur->tcp.connect_sent = TCP_CONNECT_SENT;
-                        cur->tcp.socks5_state = SOCKS5_STATE_GREETING;
-                        cur->tcp.state = TCP_LISTEN;
-                    }
-                } else if (is_tls || rport == 443 || (!is_http && rport != 80)) {
-                    if (cur->tcp.hostname[0] != 0) {
-                        if (send_http_connect(&cur->tcp, cur->socket) < 0) {
-                            write_rst(args, &cur->tcp);
-                        } else {
-                            cur->tcp.connect_sent = TCP_CONNECT_SENT;
-                            cur->tcp.state = TCP_LISTEN;
-                        }
-                    }
-                } else {
-                    cur->tcp.connect_sent = TCP_CONNECT_ESTABLISHED;
-                    cur->tcp.http_plain = (args->proxyType == PROXY_TYPE_HTTP);
-                }
-            }
-        }
-        if (should_redirect(args, rport) && cur->tcp.connect_sent != TCP_CONNECT_ESTABLISHED) {
-            char session[250];
-            sprintf(session,
-                    "%s %s loc %u rem %u acked %u",
-                    packet,
-                    strstate(cur->tcp.state),
-                    cur->tcp.local_seq - cur->tcp.local_start,
-                    cur->tcp.remote_seq - cur->tcp.remote_start,
-                    cur->tcp.acked - cur->tcp.local_start);
-            queue_tcp(args, tcphdr, session, &cur->tcp, data, datalen);
-            goto free;
-        }
-
-
-        char session[250];
-        sprintf(session,
-                "%s %s loc %u rem %u acked %u",
-                packet,
-                strstate(cur->tcp.state),
-                cur->tcp.local_seq - cur->tcp.local_start,
-                cur->tcp.remote_seq - cur->tcp.remote_start,
-                cur->tcp.acked - cur->tcp.local_start);
-
-        // Session found
-        if (cur->tcp.state == TCP_CLOSING || cur->tcp.state == TCP_CLOSE) {
-            log_android(ANDROID_LOG_WARN, "%s was closed", session);
-            write_rst(args, &cur->tcp);
-            goto free;
-        } else {
-            int oldstate = cur->tcp.state;
-            uint32_t oldlocal = cur->tcp.local_seq;
-            uint32_t oldremote = cur->tcp.remote_seq;
-
-            log_android(ANDROID_LOG_DEBUG, "%s handling", session);
-
-            cur->tcp.time = time(NULL);
-            cur->tcp.send_window = ntohs(tcphdr->window) << cur->tcp.send_scale;
-
-            // Do not change the order of the conditions
-
-            // Queue data to forward
-            if (datalen) {
-                if (cur->socket < 0) {
-                    log_android(ANDROID_LOG_ERROR, "%s data while local closed", session);
-                    write_rst(args, &cur->tcp);
-                    goto free;
-                }
-                if (cur->tcp.state == TCP_CLOSE_WAIT) {
-                    log_android(ANDROID_LOG_ERROR, "%s data while remote closed", session);
-                    write_rst(args, &cur->tcp);
-                    goto free;
-                }
-                queue_tcp(args, tcphdr, session, &cur->tcp, data, datalen);
-            }
-
-            if (tcphdr->rst /* +ACK */) {
-                // No sequence check
-                // http://tools.ietf.org/html/rfc1122#page-87
-                log_android(ANDROID_LOG_WARN, "%s received reset", session);
-                cur->tcp.state = TCP_CLOSING;
-                goto free;
-            } else {
-                if (!tcphdr->ack || ntohl(tcphdr->ack_seq) == cur->tcp.local_seq) {
-                    if (tcphdr->syn) {
-                        log_android(ANDROID_LOG_WARN, "%s repeated SYN", session);
-                        // The socket is probably not opened yet
-
-                    } else if (tcphdr->fin /* +ACK */) {
-                        if (cur->tcp.state == TCP_ESTABLISHED) {
-                            log_android(ANDROID_LOG_WARN, "%s FIN received", session);
-                            if (cur->tcp.forward == NULL) {
-                                cur->tcp.remote_seq++; // remote FIN
-                                if (write_ack(args, &cur->tcp) >= 0)
-                                    cur->tcp.state = TCP_CLOSE_WAIT;
-                            } else {
-                                cur->tcp.state = TCP_CLOSE_WAIT;
-                            }
-                        } else if (cur->tcp.state == TCP_CLOSE_WAIT) {
-                            log_android(ANDROID_LOG_WARN, "%s repeated FIN", session);
-                            // The socket is probably not closed yet
-                        } else if (cur->tcp.state == TCP_FIN_WAIT1) {
-                            log_android(ANDROID_LOG_WARN, "%s last ACK", session);
-                            cur->tcp.remote_seq++; // remote FIN
-                            if (write_ack(args, &cur->tcp) >= 0)
-                                cur->tcp.state = TCP_CLOSE;
-                        } else {
-                            log_android(ANDROID_LOG_ERROR, "%s invalid FIN", session);
-                            goto free;
-                        }
-
-                    } else if (tcphdr->ack) {
-                        cur->tcp.acked = ntohl(tcphdr->ack_seq);
-
-                        if (cur->tcp.state == TCP_SYN_RECV) {
-                            cur->tcp.state = TCP_ESTABLISHED;
-                        } else if (cur->tcp.state == TCP_ESTABLISHED) {
-                            // Do nothing
-                        } else if (cur->tcp.state == TCP_LAST_ACK) {
-                            cur->tcp.state = TCP_CLOSING;
-                        } else if (cur->tcp.state == TCP_CLOSE_WAIT) {
-                            // ACK after FIN/ACK
-                        } else if (cur->tcp.state == TCP_FIN_WAIT1) {
-                            // Do nothing
-                        } else {
-                            log_android(ANDROID_LOG_ERROR, "%s invalid state", session);
-                            goto free;
-                        }
-                    } else {
-                        log_android(ANDROID_LOG_ERROR, "%s unknown packet", session);
-                        goto free;
-                    }
-                } else {
-                    uint32_t ack = ntohl(tcphdr->ack_seq);
-                    if ((uint32_t) (ack + 1) == cur->tcp.local_seq) {
-                        // Keep alive
-                        if (cur->tcp.state == TCP_ESTABLISHED) {
-                            int on = 1;
-                            if (setsockopt(cur->socket, SOL_SOCKET, SO_KEEPALIVE, &on,
-                                           sizeof(on))) {
-                                log_android(ANDROID_LOG_ERROR,
-                                            "%s setsockopt SO_KEEPALIVE error %d: %s",
-                                            session, errno, strerror(errno));
-                            } else {
-                                log_android(ANDROID_LOG_WARN, "%s enabled keep alive", session);
-                            }
-                        } else {
-                            log_android(ANDROID_LOG_WARN, "%s keep alive", session);
-                        }
-
-                    } else if (compare_u32(ack, cur->tcp.local_seq) < 0) {
-                        if (compare_u32(ack, cur->tcp.acked) <= 0) {
-                            log_android(
-                                    ack == cur->tcp.acked ? ANDROID_LOG_WARN : ANDROID_LOG_ERROR,
-                                    "%s repeated ACK %u/%u",
-                                    session,
-                                    ack - cur->tcp.local_start,
-                                    cur->tcp.acked - cur->tcp.local_start);
-                        } else {
-                            log_android(ANDROID_LOG_WARN, "%s previous ACK %u",
-                                        session, ack - cur->tcp.local_seq);
-                            cur->tcp.acked = ack;
-                        }
-
-                        goto free;
-                    } else {
-                        log_android(ANDROID_LOG_ERROR, "%s future ACK", session);
-                        write_rst(args, &cur->tcp);
-                        goto free;
-                    }
-                }
-            }
-
-            if (cur->tcp.state != oldstate ||
-                cur->tcp.local_seq != oldlocal ||
-                cur->tcp.remote_seq != oldremote) {
-                log_android(ANDROID_LOG_INFO, "%s > %s loc %u rem %u",
-                            session,
-                            strstate(cur->tcp.state),
-                            cur->tcp.local_seq - cur->tcp.local_start,
-                            cur->tcp.remote_seq - cur->tcp.remote_start);
-            }
-        }
-    }
-    free:
-
-    return 1;
-}
-
-void queue_tcp(const struct arguments *args,
-               const struct tcphdr *tcphdr,
-               const char *session, struct tcp_session *cur,
-               const uint8_t *data, uint16_t datalen) {
-    uint32_t seq = ntohl(tcphdr->seq);
-    if (compare_u32(seq, cur->remote_seq) < 0)
-        log_android(ANDROID_LOG_WARN, "%s already forwarded %u..%u",
-                    session,
-                    seq - cur->remote_start, seq + datalen - cur->remote_start);
-    else {
-        struct segment *p = NULL;
-        struct segment *s = cur->forward;
-        while (s != NULL && compare_u32(s->seq, seq) < 0) {
-            p = s;
-            s = s->next;
-        }
-
-        if (s == NULL || compare_u32(s->seq, seq) > 0) {
-            log_android(ANDROID_LOG_DEBUG, "%s queuing %u...%u",
-                        session,
-                        seq - cur->remote_start, seq + datalen - cur->remote_start);
-            struct segment *n = malloc(sizeof(struct segment));
-            n->seq = seq;
-            n->len = datalen;
-            n->sent = 0;
-            n->psh = tcphdr->psh;
-            n->data = malloc(datalen);
-            memcpy(n->data, data, datalen);
-
-            n->next = s;
-            if (p == NULL) {
-                cur->forward = n;
-            } else {
-                p->next = n;
-            }
-        } else if (s != NULL && s->seq == seq) {
-            if (s->len == datalen) {
-                log_android(ANDROID_LOG_WARN, "%s segment already queued %u..%u",
-                            session,
-                            s->seq - cur->remote_start, s->seq + s->len - cur->remote_start);
-            } else if (s->len < datalen) {
-                log_android(ANDROID_LOG_WARN, "%s segment smaller %u..%u > %u",
-                            session,
-                            s->seq - cur->remote_start, s->seq + s->len - cur->remote_start,
-                            s->seq + datalen - cur->remote_start);
-                free(s->data);
-                s->data = malloc(datalen);
-                memcpy(s->data, data, datalen);
-                s->len = datalen;
-                s->psh = tcphdr->psh;
-            } else {
-                log_android(ANDROID_LOG_ERROR, "%s segment larger %u..%u < %u",
-                            session,
-                            s->seq - cur->remote_start, s->seq + s->len - cur->remote_start,
-                            s->seq + datalen - cur->remote_start);
-            }
-        }
-    }
-}
-
-int open_tcp_socket(const struct arguments *args,
-                    const struct tcp_session *cur, const struct allowed *redirect) {
-    int sock;
-    int version;
-
-    int rport = htons(cur->dest);
-    if (!should_redirect(args, rport)) {
-        redirect = NULL;
-    }
-
-    if (redirect == NULL) {
-        version = cur->version;
-    } else {
-        version = (strstr(redirect->raddr, ":") == NULL ? 4 : 6);
-    }
-
-    // Get TCP socket
-    if ((sock = socket(version == 4 ? PF_INET : PF_INET6, SOCK_STREAM, 0)) < 0) {
-        log_android(ANDROID_LOG_ERROR, "socket error %d: %s", errno, strerror(errno));
-        return -1;
-    }
-
-    // Protect
-    if (protect_socket(args, sock) < 0) {
-        close(sock);
-        return -1;
-    }
-
-    // Set non blocking
-    int flags = fcntl(sock, F_GETFL, 0);
-    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
-        log_android(ANDROID_LOG_ERROR, "fcntl socket O_NONBLOCK error %d: %s",
-                    errno, strerror(errno));
-        close(sock);
-        return -1;
-    }
-
-    // Build target address
-    struct sockaddr_in addr4;
-    struct sockaddr_in6 addr6;
-    if (redirect == NULL) {
-        if (version == 4) {
-            addr4.sin_family = AF_INET;
-            addr4.sin_addr.s_addr = (__be32) cur->daddr.ip4;
-            addr4.sin_port = cur->dest;
-        } else {
-            addr6.sin6_family = AF_INET6;
-            memcpy(&addr6.sin6_addr, &cur->daddr.ip6, 16);
-            addr6.sin6_port = cur->dest;
-        }
-    } else {
-        log_android(ANDROID_LOG_WARN, "TCP%d redirect to %s/%u",
-                    version, redirect->raddr, redirect->rport);
-
-        if (version == 4) {
-            addr4.sin_family = AF_INET;
-            inet_pton(AF_INET, redirect->raddr, &addr4.sin_addr);
-            addr4.sin_port = htons(redirect->rport);
-        } else {
-            addr6.sin6_family = AF_INET6;
-            inet_pton(AF_INET6, redirect->raddr, &addr6.sin6_addr);
-            addr6.sin6_port = htons(redirect->rport);
-        }
-    }
-
-    // Initiate connect
-    int err = connect(sock,
-                      (const struct sockaddr *) (version == 4 ? &addr4 : &addr6),
-                      (socklen_t) (version == 4
-                                   ? sizeof(struct sockaddr_in)
-                                   : sizeof(struct sockaddr_in6)));
-    if (err < 0 && errno != EINPROGRESS) {
-        log_android(ANDROID_LOG_ERROR, "connect error %d: %s", errno, strerror(errno));
-        close(sock);
-        return -1;
-    }
-
-    return sock;
-}
-
-int write_syn_ack(const struct arguments *args, struct tcp_session *cur) {
-    if (write_tcp(args, cur, NULL, 0, 1, 1, 0, 0) < 0) {
-        cur->state = TCP_CLOSING;
-        return -1;
-    }
-    return 0;
-}
-
-int write_ack(const struct arguments *args, struct tcp_session *cur) {
-    if (write_tcp(args, cur, NULL, 0, 0, 1, 0, 0) < 0) {
-        cur->state = TCP_CLOSING;
-        return -1;
-    }
-    return 0;
-}
-
-int write_data(const struct arguments *args, struct tcp_session *cur,
-               const uint8_t *buffer, size_t length) {
-    if (write_tcp(args, cur, buffer, length, 0, 1, 0, 0) < 0) {
-        cur->state = TCP_CLOSING;
-        return -1;
-    }
-    return 0;
-}
-
-int write_fin_ack(const struct arguments *args, struct tcp_session *cur) {
-    if (write_tcp(args, cur, NULL, 0, 0, 1, 1, 0) < 0) {
-        cur->state = TCP_CLOSING;
-        return -1;
-    }
-    return 0;
-}
-
-void write_rst(const struct arguments *args, struct tcp_session *cur) {
-    // https://www.snellman.net/blog/archive/2016-02-01-tcp-rst/
-    int ack = 0;
-    if (cur->state == TCP_LISTEN) {
-        ack = 1;
-        cur->remote_seq++; // SYN
-    }
-    write_tcp(args, cur, NULL, 0, 0, ack, 0, 1);
-    if (cur->state != TCP_CLOSE) {
-        cur->state = TCP_CLOSING;
-    }
-}
-
-ssize_t write_tcp(const struct arguments *args, const struct tcp_session *cur,
-                  const uint8_t *data, size_t datalen,
-                  int syn, int ack, int fin, int rst) {
-    size_t len;
-    u_int8_t *buffer;
-    struct tcphdr *tcp;
-    uint16_t csum;
-    char source[INET6_ADDRSTRLEN + 1];
-    char dest[INET6_ADDRSTRLEN + 1];
-
-    // Build packet
-    int optlen = (syn ? 4 + 3 + 1 : 0);
-    uint8_t *options;
-    if (cur->version == 4) {
-        len = sizeof(struct iphdr) + sizeof(struct tcphdr) + optlen + datalen;
-        buffer = malloc(len);
-        struct iphdr *ip4 = (struct iphdr *) buffer;
-        tcp = (struct tcphdr *) (buffer + sizeof(struct iphdr));
-        options = buffer + sizeof(struct iphdr) + sizeof(struct tcphdr);
-        if (datalen) {
-            memcpy(buffer + sizeof(struct iphdr) + sizeof(struct tcphdr) + optlen, data, datalen);
-        }
-
-        // Build IP4 header
-        memset(ip4, 0, sizeof(struct iphdr));
-        ip4->version = 4;
-        ip4->ihl = sizeof(struct iphdr) >> 2;
-        ip4->tot_len = htons(len);
-        ip4->ttl = IPDEFTTL;
-        ip4->protocol = IPPROTO_TCP;
-        ip4->saddr = cur->daddr.ip4;
-        ip4->daddr = cur->saddr.ip4;
-
-        // Calculate IP4 checksum
-        ip4->check = ~calc_checksum(0, (uint8_t *) ip4, sizeof(struct iphdr));
-
-        // Calculate TCP4 checksum
-        struct ippseudo pseudo;
-        memset(&pseudo, 0, sizeof(struct ippseudo));
-        pseudo.ippseudo_src.s_addr = (__be32) ip4->saddr;
-        pseudo.ippseudo_dst.s_addr = (__be32) ip4->daddr;
-        pseudo.ippseudo_p = ip4->protocol;
-        pseudo.ippseudo_len = htons(sizeof(struct tcphdr) + optlen + datalen);
-
-        csum = calc_checksum(0, (uint8_t *) &pseudo, sizeof(struct ippseudo));
-    } else {
-        len = sizeof(struct ip6_hdr) + sizeof(struct tcphdr) + optlen + datalen;
-        buffer = malloc(len);
-        struct ip6_hdr *ip6 = (struct ip6_hdr *) buffer;
-        tcp = (struct tcphdr *) (buffer + sizeof(struct ip6_hdr));
-        options = buffer + sizeof(struct ip6_hdr) + sizeof(struct tcphdr);
-        if (datalen) {
-            memcpy(buffer + sizeof(struct ip6_hdr) + sizeof(struct tcphdr) + optlen, data, datalen);
-        }
-
-        // Build IP6 header
-        memset(ip6, 0, sizeof(struct ip6_hdr));
-        ip6->ip6_ctlun.ip6_un1.ip6_un1_plen = htons(len - sizeof(struct ip6_hdr));
-        ip6->ip6_ctlun.ip6_un1.ip6_un1_nxt = IPPROTO_TCP;
-        ip6->ip6_ctlun.ip6_un1.ip6_un1_hlim = IPDEFTTL;
-        ip6->ip6_ctlun.ip6_un2_vfc = 0x60;
-        memcpy(&(ip6->ip6_src), &cur->daddr.ip6, 16);
-        memcpy(&(ip6->ip6_dst), &cur->saddr.ip6, 16);
-
-        // Calculate TCP6 checksum
-        struct ip6_hdr_pseudo pseudo;
-        memset(&pseudo, 0, sizeof(struct ip6_hdr_pseudo));
-        memcpy(&pseudo.ip6ph_src, &ip6->ip6_dst, 16);
-        memcpy(&pseudo.ip6ph_dst, &ip6->ip6_src, 16);
-        pseudo.ip6ph_len = ip6->ip6_ctlun.ip6_un1.ip6_un1_plen;
-        pseudo.ip6ph_nxt = ip6->ip6_ctlun.ip6_un1.ip6_un1_nxt;
-
-        csum = calc_checksum(0, (uint8_t *) &pseudo, sizeof(struct ip6_hdr_pseudo));
-    }
-
-
-    // Build TCP header
-    memset(tcp, 0, sizeof(struct tcphdr));
-    tcp->source = cur->dest;
-    tcp->dest = cur->source;
-    tcp->seq = htonl(cur->local_seq);
-    tcp->ack_seq = htonl((uint32_t) (cur->remote_seq));
-    tcp->doff = (__u16) ((sizeof(struct tcphdr) + optlen) >> 2);
-    tcp->syn = (__u16) syn;
-    tcp->ack = (__u16) ack;
-    tcp->fin = (__u16) fin;
-    tcp->rst = (__u16) rst;
-    tcp->window = htons(cur->recv_window >> cur->recv_scale);
-
-    if (!tcp->ack) {
-        tcp->ack_seq = 0;
-    }
-
-    // TCP options
-    if (syn) {
-        *(options) = 2; // MSS
-        *(options + 1) = 4; // total option length
-        *((uint16_t *) (options + 2)) = get_default_mss(cur->version);
-
-        *(options + 4) = 3; // window scale
-        *(options + 5) = 3; // total option length
-        *(options + 6) = cur->recv_scale;
-
-        *(options + 7) = 0; // End, padding
-    }
-
-    // Continue checksum
-    csum = calc_checksum(csum, (uint8_t *) tcp, sizeof(struct tcphdr));
-    csum = calc_checksum(csum, options, (size_t) optlen);
-    csum = calc_checksum(csum, data, datalen);
-    tcp->check = ~csum;
-
-    inet_ntop(cur->version == 4 ? AF_INET : AF_INET6,
-              cur->version == 4 ? &cur->saddr.ip4 : &cur->saddr.ip6, source, sizeof(source));
-    inet_ntop(cur->version == 4 ? AF_INET : AF_INET6,
-              cur->version == 4 ? &cur->daddr.ip4 : &cur->daddr.ip6, dest, sizeof(dest));
-
-    // Send packet
-    log_android(ANDROID_LOG_DEBUG,
-                "TCP sending%s%s%s%s to tun %s/%u seq %u ack %u data %u",
-                (tcp->syn ? " SYN" : ""),
-                (tcp->ack ? " ACK" : ""),
-                (tcp->fin ? " FIN" : ""),
-                (tcp->rst ? " RST" : ""),
-                dest, ntohs(tcp->dest),
-                ntohl(tcp->seq) - cur->local_start,
-                ntohl(tcp->ack_seq) - cur->remote_start,
-                datalen);
-
-    ssize_t res = write(args->tun, buffer, len);
-
-    free(buffer);
-
-    if (res != len) {
-        log_android(ANDROID_LOG_ERROR, "TCP write %d/%d", res, len);
-        return -1;
-    }
-
-    return res;
+    settle(e, t, process_data(e, t, seq, tcp + header, len, flags & FLAG_FIN));
 }
