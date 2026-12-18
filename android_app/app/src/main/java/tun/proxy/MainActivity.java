@@ -43,6 +43,7 @@ import tun.utils.NetUtil;
 
 public class MainActivity extends AppCompatActivity {
     private static final String TAG = "MainActivity";
+    private static final String STATE_PROFILE = "profile";
 
     Button startButton;
     Button stopButton;
@@ -134,7 +135,10 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        setupProfileSpinner();
+        // A recreated screen restores its input, a new one shows the settings used last
+        setupProfileSpinner(savedInstanceState != null
+                ? savedInstanceState.getInt(STATE_PROFILE)
+                : MyApplication.getInstance().loadSelectedProfile());
 
         startButton.setOnClickListener(v -> startVpn());
         stopButton.setOnClickListener(v -> stopVpn());
@@ -142,7 +146,13 @@ public class MainActivity extends AppCompatActivity {
         loadHostPort();
     }
 
-    private void setupProfileSpinner() {
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_PROFILE, profileSpinner.getSelectedItemPosition());
+    }
+
+    private void setupProfileSpinner(int selected) {
         profileList = new ArrayList<>();
         profileList.add(new ProfileItem(getString(R.string.profile_manual), "", -1, MyApplication.ProxyType.HTTP));
         profileList.addAll(MyApplication.getInstance().loadProfiles());
@@ -150,11 +160,15 @@ public class MainActivity extends AppCompatActivity {
         profileAdapter = new ArrayAdapter<>(this, R.layout.spinner_item, profileList);
         profileAdapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
         profileSpinner.setAdapter(profileAdapter);
+        if (selected > 0 && selected < profileList.size()) {
+            lastProfilePosition = selected; // keep the input, do not apply the profile again
+            profileSpinner.setSelection(selected);
+        }
 
         profileSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                // The spinner fires once on layout for the initial "Manual" selection.
+                // The spinner fires once on layout for the initial selection.
                 // Only apply when the selection actually changed, so the saved host:port is kept.
                 if (position == lastProfilePosition) {
                     return;
@@ -415,6 +429,7 @@ public class MainActivity extends AppCompatActivity {
             edit.putString(Tun2HttpVpnService.PREF_PROXY_USERNAME, username);
             edit.putString(Tun2HttpVpnService.PREF_PROXY_PASSWORD, password);
             edit.apply();
+            MyApplication.getInstance().storeSelectedProfile(profileSpinner.getSelectedItemPosition());
         } catch (NumberFormatException e) {
             hostPortEditText.setError(getString(R.string.enter_host));
             return false;

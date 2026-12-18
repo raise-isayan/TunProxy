@@ -60,6 +60,17 @@ public class MyApplication extends Application {
         }
     }
 
+    // Position in the profile list of the connection settings in use, 0: no profile ("Manual")
+    private static final String PREF_SELECTED_PROFILE = "pref_selected_profile";
+
+    public int loadSelectedProfile() {
+        return PreferenceManager.getDefaultSharedPreferences(this).getInt(PREF_SELECTED_PROFILE, 0);
+    }
+
+    public void storeSelectedProfile(int position) {
+        PreferenceManager.getDefaultSharedPreferences(this).edit().putInt(PREF_SELECTED_PROFILE, position).apply();
+    }
+
     /*
      * VPN connection setting
      */

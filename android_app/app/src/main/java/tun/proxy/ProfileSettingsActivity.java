@@ -92,6 +92,7 @@ public class ProfileSettingsActivity extends AppCompatActivity {
                                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
                                     profileList.remove(position);
                                     MyApplication.getInstance().storeProfiles(profileList);
+                                    keepSelectedProfile(position + 1); // "Manual" comes first
                                     notifyDataSetChanged();
                                 })
                                 .setNegativeButton(android.R.string.cancel, null)
@@ -127,6 +128,17 @@ public class ProfileSettingsActivity extends AppCompatActivity {
             return true;
         }
         return super.onOptionsItemSelected(item);
+    }
+
+    // Profiles following the deleted one have moved up
+    private void keepSelectedProfile(int deleted) {
+        MyApplication app = MyApplication.getInstance();
+        int selected = app.loadSelectedProfile();
+        if (selected == deleted) {
+            app.storeSelectedProfile(0);
+        } else if (selected > deleted) {
+            app.storeSelectedProfile(selected - 1);
+        }
     }
 
     private void showProfileEditDialog(ProfileItem profile, int position) {
