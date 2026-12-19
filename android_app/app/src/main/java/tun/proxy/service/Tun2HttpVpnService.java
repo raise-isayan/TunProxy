@@ -153,7 +153,7 @@ public class Tun2HttpVpnService extends VpnService {
                     Log.w(TAG, "Closing the VPN interface failed", e);
                 }
                 tunnel = null;
-                MyApplication.getInstance().storeProxyRunning(false);
+                MyApplication.getInstance().setProxyRunning(false);
             }
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
@@ -269,7 +269,7 @@ public class Tun2HttpVpnService extends VpnService {
                     return; // disconnected in the meantime
                 }
                 if (nativeStart(tun.getFd(), ip, port, type.ordinal(), user, password, challenge, dhcpDns)) {
-                    MyApplication.getInstance().storeProxyRunning(true);
+                    MyApplication.getInstance().setProxyRunning(true);
                     return;
                 }
             }

@@ -120,7 +120,6 @@ public class MyApplication extends Application {
      * Proxy setting
      */
     public static final String PREF_PROXY_CONNECTIVITY_CHECK = "pref_proxy_connectivity_check";
-    public static final String PREF_RUNNING = "pref_proxy_running";
 
     public boolean loadProxyConnectivityCheck(boolean defValue) {
         final SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
@@ -133,15 +132,16 @@ public class MyApplication extends Application {
         editor.putBoolean(PREF_PROXY_CONNECTIVITY_CHECK, connectivity).apply();
     }
 
-    public boolean loadProxyRunning(boolean defValue) {
-        final SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
-        return prefs.getBoolean(PREF_RUNNING, defValue);
+    // Not stored in the preferences: the VPN ends with the process, for example when the
+    // application is updated, and a stored value would stay true
+    private volatile boolean proxyRunning = false;
+
+    public boolean isProxyRunning() {
+        return proxyRunning;
     }
 
-    public void storeProxyRunning(boolean running) {
-        final SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
-        final SharedPreferences.Editor editor = prefs.edit();
-        editor.putBoolean(PREF_RUNNING, running).apply();
+    public void setProxyRunning(boolean running) {
+        proxyRunning = running;
     }
 
     /*

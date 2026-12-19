@@ -80,7 +80,7 @@ public class ProfileSettingsActivity extends AppCompatActivity {
                         textType.setText(item.getType().name());
                     }
 
-                    boolean running = MyApplication.getInstance().loadProxyRunning(false);
+                    boolean running = MyApplication.getInstance().isProxyRunning();
                     btnEdit.setEnabled(!running);
                     btnDelete.setEnabled(!running);
 
@@ -115,7 +115,7 @@ public class ProfileSettingsActivity extends AppCompatActivity {
     public boolean onPrepareOptionsMenu(Menu menu) {
         MenuItem item = menu.findItem(R.id.action_add_profile);
         if (item != null) {
-            boolean running = MyApplication.getInstance().loadProxyRunning(false);
+            boolean running = MyApplication.getInstance().isProxyRunning();
             item.setEnabled(!running);
         }
         return super.onPrepareOptionsMenu(menu);
