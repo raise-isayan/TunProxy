@@ -184,7 +184,7 @@ public class NetUtil {
         }
         try {
             HostPortPair hostPortPair = HostPortPair.parse(hostPort);
-            if (!(isValidIPv4Address(hostPortPair.getHost()) || isDomain(hostPortPair.getHost()))) {
+            if (!isValidHost(hostPortPair.getHost())) {
                 return false;
             }
             if (!isValiPort(hostPortPair.getPort())) {
@@ -213,7 +213,7 @@ public class NetUtil {
     }
 
     public static boolean isValidHost(String host) {
-        return isValidIPv4Address(host) || isDomain(host);
+        return isValidIPv4Address(host) || isValidIPv6Address(host) || isDomain(host);
     }
 
     public static List<String> getDefaultDNS(Context applicationContext) {

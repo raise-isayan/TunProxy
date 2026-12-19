@@ -20,7 +20,7 @@ When you start the TunProxy application, the following screen will be launched.
     * Configure it manually.
 
 * Proxy address (host:port)
-  * Specify the destination proxy server in the format ** host:port **.
+  * Specify the destination proxy server in the format ** host:port **. Enclose an IPv6 address in brackets, such as ** [2001:db8::1]:8080 **.
     When you specify an IP address, use the IPv4 format.
 
 * Proxy Type

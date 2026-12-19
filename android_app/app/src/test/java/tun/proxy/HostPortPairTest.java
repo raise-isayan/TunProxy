@@ -54,6 +54,14 @@ public class HostPortPairTest {
     }
 
     @Test
+    public void testIPv6() {
+        HostPortPair pair = HostPortPair.parse("[2001:db8::1]:8080");
+        assertEquals("2001:db8::1", pair.getHost());
+        assertEquals(8080, pair.getPort());
+        assertEquals("[2001:db8::1]:8080", HostPortPair.valueOf(pair.getHost(), pair.getPort()));
+    }
+
+    @Test
     public void testEq()  {
         String hostPort1 = HostPortPair.valueOf("127.0.0.1", 8080);
         String hostPort2 = HostPortPair.valueOf("127.0.0.1", 8080);

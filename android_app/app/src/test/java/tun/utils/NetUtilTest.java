@@ -22,6 +22,20 @@ public class NetUtilTest {
         assertFalse(NetUtil.isValidHostPort("127.256.0.1:8000"));
         assertTrue(NetUtil.isValidHostPort("www.example.com:8000"));
         assertTrue(NetUtil.isValidHostPort("localhost:8080"));
+        assertTrue(NetUtil.isValidHostPort("[::1]:8080"));
+        assertTrue(NetUtil.isValidHostPort("[2001:db8::1]:8080"));
+        assertFalse(NetUtil.isValidHostPort("[2001:db8::1]:65536"));
+        assertFalse(NetUtil.isValidHostPort("[2001:db8::1]:"));
+        assertFalse(NetUtil.isValidHostPort("[2001:db8::1]"));
+        assertFalse(NetUtil.isValidHostPort("2001:db8::1:8080"));
+        assertFalse(NetUtil.isValidHostPort("[[::1]]:8080"));
+        assertFalse(NetUtil.isValidHostPort("[::1:8080"));
+        assertFalse(NetUtil.isValidHostPort("[]:8080"));
+        assertFalse(NetUtil.isValidHostPort("[:8080"));
+        assertFalse(NetUtil.isValidHostPort("[2001:db8::xyz]:8080"));
+        assertFalse(NetUtil.isValidHostPort("[127.0.0.1]:8080"));
+        assertFalse(NetUtil.isValidHostPort("[localhost]:8080"));
+        assertFalse(NetUtil.isValidHostPort(":8080"));
     }
 
     @Test
