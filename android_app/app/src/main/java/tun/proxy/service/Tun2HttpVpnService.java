@@ -65,6 +65,9 @@ public class Tun2HttpVpnService extends VpnService {
     // and while holding the monitor of this object.
     private volatile ParcelFileDescriptor tunnel;
 
+    // Resolves the proxy host before the VPN is established, null otherwise. Main thread only.
+    private Thread resolver;
+
     private static native int nativeMtu();
 
     private native boolean nativeStart(int tun, String proxyIp, int proxyPort, int proxyType,
@@ -94,7 +97,7 @@ public class Tun2HttpVpnService extends VpnService {
      */
     public class LocalBinder extends Binder {
         public boolean isConnected() {
-            return tunnel != null;
+            return tunnel != null || resolver != null;
         }
     }
 
@@ -135,9 +138,40 @@ public class Tun2HttpVpnService extends VpnService {
      */
 
     private void connect() {
-        if (tunnel != null) {
+        if (tunnel != null || resolver != null) {
             return;
         }
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
+        final String host = prefs.getString(PREF_PROXY_HOST, "");
+        final int port = prefs.getInt(PREF_PROXY_PORT, -1);
+        if (!NetUtil.isValidHost(host) || !NetUtil.isValiPort(port)) {
+            return;
+        }
+        // Must be done before the VPN is established: this application can be routed into the VPN,
+        // where no DNS query is answered until the engine runs, and the engine needs this address.
+        resolver = new Thread(() -> {
+            String ip = null;
+            try {
+                ip = InetAddress.getByName(host).getHostAddress();
+            } catch (UnknownHostException e) {
+                Log.e(TAG, "DNS resolution failed for " + host + ": " + e.getMessage());
+            }
+            final Thread current = Thread.currentThread();
+            final String proxyIp = ip;
+            mainHandler.post(() -> {
+                if (resolver != current) {
+                    return; // disconnected in the meantime
+                }
+                resolver = null;
+                if (proxyIp != null) {
+                    establish(proxyIp, port);
+                }
+            });
+        });
+        resolver.start();
+    }
+
+    private void establish(String proxyIp, int proxyPort) {
         boolean proxyDns = isProxyDns();
         List<String> dnsServers = proxyDns ? Collections.singletonList(PROXY_DNS_SERVER) : selectDnsServers();
         ParcelFileDescriptor established = configure(dnsServers).establish();
@@ -145,10 +179,11 @@ public class Tun2HttpVpnService extends VpnService {
             throw new IllegalStateException(getString(R.string.msg_start_failed));
         }
         tunnel = established;
-        startProxy(established, getDhcpDns(dnsServers), proxyDns);
+        startProxy(established, proxyIp, proxyPort, getDhcpDns(dnsServers), proxyDns);
     }
 
     private void disconnect() {
+        resolver = null;
         synchronized (this) {
             if (tunnel != null) {
                 nativeStop();
@@ -246,10 +281,8 @@ public class Tun2HttpVpnService extends VpnService {
         return dnsList.toArray(new String[0]);
     }
 
-    private void startProxy(ParcelFileDescriptor tun, String[] dhcpDns, boolean proxyDns) {
+    private void startProxy(ParcelFileDescriptor tun, String ip, int port, String[] dhcpDns, boolean proxyDns) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
-        final String host = prefs.getString(PREF_PROXY_HOST, "");
-        final int port = prefs.getInt(PREF_PROXY_PORT, -1);
         final MyApplication.ProxyType type = MyApplication.ProxyType.valueOf(
                 prefs.getString(PREF_PROXY_TYPE, MyApplication.ProxyType.HTTP.name()));
         final MyApplication.AuthMethod authMethod = MyApplication.AuthMethod.valueOf(
@@ -258,18 +291,7 @@ public class Tun2HttpVpnService extends VpnService {
         final String user = useAuth ? prefs.getString(PREF_PROXY_USERNAME, "") : "";
         final String password = useAuth ? prefs.getString(PREF_PROXY_PASSWORD, "") : "";
 
-        if (!NetUtil.isValidHost(host) || !NetUtil.isValiPort(port)) {
-            return;
-        }
         new Thread(() -> {
-            String ip;
-            try {
-                ip = InetAddress.getByName(host).getHostAddress();
-            } catch (UnknownHostException e) {
-                Log.e(TAG, "DNS resolution failed for " + host + ": " + e.getMessage());
-                disconnectLater(tun);
-                return;
-            }
             // HTTP proxy: learn whether Basic or Digest is required before the first request
             String challenge = "";
             if (type == MyApplication.ProxyType.HTTP && !TextUtils.isEmpty(user)) {
