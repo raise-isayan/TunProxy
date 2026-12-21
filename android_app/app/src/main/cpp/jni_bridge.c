@@ -138,7 +138,8 @@ Java_tun_proxy_service_Tun2HttpVpnService_nativeMtu(JNIEnv *env, jclass type) {
 JNIEXPORT jboolean JNICALL
 Java_tun_proxy_service_Tun2HttpVpnService_nativeStart(
         JNIEnv *env, jobject service, jint tun, jstring proxy_ip, jint proxy_port, jint proxy_type,
-        jstring user, jstring password, jstring challenge, jobjectArray dhcp_dns) {
+        jstring user, jstring password, jstring challenge, jobjectArray dhcp_dns,
+        jboolean proxy_dns) {
     struct engine_config config = {.tun = tun, .proxy_type = (enum proxy_type) proxy_type};
     char ip[128];
     copy_string(env, proxy_ip, ip, sizeof(ip));
@@ -147,6 +148,7 @@ Java_tun_proxy_service_Tun2HttpVpnService_nativeStart(
         return JNI_FALSE;
     }
     set_dhcp_dns(env, &config, dhcp_dns);
+    config.proxy_dns = proxy_dns == JNI_TRUE;
 
     pthread_mutex_lock(&lock);
     if (active == NULL) {

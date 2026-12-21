@@ -37,6 +37,14 @@ TunProxyアプリを起動すると以下の画面が起動します。
   * Username/Password
      ユーザ/パスワード指定
 
+* DNS resolution
+  * Proxy
+     プロキシ側で名前解決します。端末からDNSサーバへの問い合わせは行わず、ホスト名をプロキシに渡します。
+     アプリには仮のIPアドレス (198.18.0.0/15) を返します。このアドレス宛のUDP通信 (QUICなど) とpingは利用できません。
+     A / AAAA / HTTPS 以外のレコード (MX, TXT, SRVなど) は解決できません。
+  * Custom DNS (デフォルト)
+     DNS setting の設定に従います。Use Custom DNS が無効の場合は端末のDNSサーバを使用します。
+
 * [Start] ボタン
   * 接続を開始します。
 * [Stop] ボタン

@@ -116,6 +116,15 @@ public class MyApplication extends Application {
 
     public enum AuthMethod {NONE, USERNAME_PASSWORD}
 
+    // Same order as the array dns_resolutions
+    public enum DnsResolution {
+        PROXY,      // the proxy is given host names, no DNS server is used
+        CUSTOM_DNS; // the DNS servers of the DNS setting are used
+
+        // Behavior of the versions without this setting
+        public static final DnsResolution DEFAULT = CUSTOM_DNS;
+    }
+
     /*
      * Proxy setting
      */

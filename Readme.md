@@ -37,6 +37,14 @@ When you start the TunProxy application, the following screen will be launched.
   * Username/Password
      Specify username and password
 
+* DNS resolution
+  * Proxy
+     Names are resolved by the proxy. No DNS server is queried by the device, the proxy is given the host name instead.
+     Applications receive placeholder IP addresses (198.18.0.0/15). UDP (such as QUIC) and ping do not work with these addresses.
+     Records other than A / AAAA / HTTPS (MX, TXT, SRV and so on) can not be resolved.
+  * Custom DNS (default)
+     Follows the DNS setting. The DNS servers of the device are used when Use Custom DNS is disabled.
+
 * [Start] button
   * Start the VPN service.
 * [Stop] button

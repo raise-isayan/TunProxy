@@ -111,6 +111,21 @@
             android:layout_width="match_parent"
             android:layout_height="12dp" />
 
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/dns_resolution"
+            android:textSize="12sp" />
+
+        <Spinner
+            android:id="@+id/dns_resolution"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <Space
+            android:layout_width="match_parent"
+            android:layout_height="12dp" />
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="match_parent"

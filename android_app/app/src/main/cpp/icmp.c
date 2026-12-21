@@ -18,6 +18,9 @@
 #define ECHO_MAX (65535 - IP_HEADER_MAX)
 #define V4_ECHO_REQUEST 8
 #define V6_ECHO_REQUEST 128
+#define V4_UNREACHABLE 3
+#define CODE_PORT 3
+#define QUOTE_LEN 8 // bytes of the datagram behind its IP header, RFC 792
 
 static void icmp_event(struct engine *e, struct flow *f, uint32_t events) {
     (void) events;
@@ -55,6 +58,9 @@ void icmp_input(struct engine *e, struct packet *p) {
     if (p->len < ECHO_HEADER_LEN || p->body[0] != (v4 ? V4_ECHO_REQUEST : V6_ECHO_REQUEST)) {
         return;
     }
+    if (e->fake_dns != NULL && fake_dns_is_fake(&p->key)) {
+        return; // there is no host to ask
+    }
     p->key.sport = get_be16(p->body + 4);
 
     struct flow *f = flow_find(e, &p->key);
@@ -83,4 +89,27 @@ void icmp_input(struct engine *e, struct packet *p) {
         LOGW("ICMP send: %s", strerror(errno));
         flow_close(e, f);
     }
+}
+
+void icmp_port_unreachable(struct engine *e, const struct packet *p) {
+    if (p->key.version != 4 || p->len < QUOTE_LEN) {
+        return;
+    }
+    struct flow_key key = p->key;
+    key.proto = PROTO_ICMP;
+    uint8_t *icmp = engine_reply_body(e, 4);
+    put_be32(icmp, V4_UNREACHABLE << 24 | CODE_PORT << 16);
+    put_be32(icmp + 4, 0);
+
+    // The quoted header points from the application to the remote side
+    struct flow_key quoted = p->key;
+    memcpy(quoted.src, p->key.dst, sizeof(quoted.src));
+    memcpy(quoted.dst, p->key.src, sizeof(quoted.dst));
+    uint8_t *quote = icmp + ECHO_HEADER_LEN;
+    packet_write_reply_header(quote, &quoted, p->len);
+    memcpy(quote + IPV4_HEADER_LEN, p->body, QUOTE_LEN);
+
+    size_t len = ECHO_HEADER_LEN + IPV4_HEADER_LEN + QUOTE_LEN;
+    put_be16(icmp + 2, inet_checksum(icmp, len));
+    engine_reply(e, &key, len);
 }

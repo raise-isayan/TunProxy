@@ -28,6 +28,7 @@ import java.net.Socket;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -46,6 +47,9 @@ public class Tun2HttpVpnService extends VpnService {
     public static final String PREF_PROXY_AUTH_METHOD = "pref_proxy_auth_method";
     public static final String PREF_PROXY_USERNAME = "pref_proxy_username";
     public static final String PREF_PROXY_PASSWORD = "pref_proxy_password";
+    public static final String PREF_PROXY_DNS_RESOLUTION = "pref_proxy_dns_resolution";
+    // Not a real server, the engine answers all queries. Reserved by fake_dns.c
+    private static final String PROXY_DNS_SERVER = "198.18.0.1";
     private static final int AUTH_PROBE_TIMEOUT = 5000; // milliseconds
 
     private static final String ACTION_CONNECT = "tun.proxy.action.CONNECT";
@@ -65,7 +69,7 @@ public class Tun2HttpVpnService extends VpnService {
 
     private native boolean nativeStart(int tun, String proxyIp, int proxyPort, int proxyType,
                                        String proxyUser, String proxyPass, String authChallenge,
-                                       String[] dhcpDns);
+                                       String[] dhcpDns, boolean proxyDns);
 
     private static native void nativeStop();
 
@@ -134,13 +138,14 @@ public class Tun2HttpVpnService extends VpnService {
         if (tunnel != null) {
             return;
         }
-        List<String> dnsServers = selectDnsServers();
+        boolean proxyDns = isProxyDns();
+        List<String> dnsServers = proxyDns ? Collections.singletonList(PROXY_DNS_SERVER) : selectDnsServers();
         ParcelFileDescriptor established = configure(dnsServers).establish();
         if (established == null) {
             throw new IllegalStateException(getString(R.string.msg_start_failed));
         }
         tunnel = established;
-        startProxy(established, getDhcpDns(dnsServers));
+        startProxy(established, getDhcpDns(dnsServers), proxyDns);
     }
 
     private void disconnect() {
@@ -157,6 +162,12 @@ public class Tun2HttpVpnService extends VpnService {
             }
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+    }
+
+    private boolean isProxyDns() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
+        return MyApplication.DnsResolution.valueOf(prefs.getString(PREF_PROXY_DNS_RESOLUTION,
+                MyApplication.DnsResolution.DEFAULT.name())) == MyApplication.DnsResolution.PROXY;
     }
 
     private List<String> selectDnsServers() {
@@ -235,7 +246,7 @@ public class Tun2HttpVpnService extends VpnService {
         return dnsList.toArray(new String[0]);
     }
 
-    private void startProxy(ParcelFileDescriptor tun, String[] dhcpDns) {
+    private void startProxy(ParcelFileDescriptor tun, String[] dhcpDns, boolean proxyDns) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
         final String host = prefs.getString(PREF_PROXY_HOST, "");
         final int port = prefs.getInt(PREF_PROXY_PORT, -1);
@@ -268,7 +279,7 @@ public class Tun2HttpVpnService extends VpnService {
                 if (tunnel != tun) {
                     return; // disconnected in the meantime
                 }
-                if (nativeStart(tun.getFd(), ip, port, type.ordinal(), user, password, challenge, dhcpDns)) {
+                if (nativeStart(tun.getFd(), ip, port, type.ordinal(), user, password, challenge, dhcpDns, proxyDns)) {
                     MyApplication.getInstance().setProxyRunning(true);
                     return;
                 }

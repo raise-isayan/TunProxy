@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+#include "fake_dns.h"
 #include "packet.h"
 #include "proxy_handshake.h"
 
@@ -22,6 +23,7 @@ struct engine_config {
     enum proxy_type proxy_type;
     uint8_t dhcp_dns[DHCP_DNS_MAX][4];
     int dhcp_dns_count;
+    bool proxy_dns; // names are resolved by the proxy, see fake_dns.h
     // Exclude a socket from the VPN, called on the engine thread
     bool (*protect)(void *context, int fd);
     void *protect_context;
@@ -61,6 +63,7 @@ struct engine {
     struct flow *closed;
     int flow_count;
     int flow_limit;
+    struct fake_dns *fake_dns; // NULL unless proxy_dns is set
     uint8_t packet[IP_HEADER_MAX + 65536];
 };
 
@@ -109,6 +112,9 @@ void tcp_input(struct engine *e, struct packet *p);
 void udp_input(struct engine *e, struct packet *p);
 
 void icmp_input(struct engine *e, struct packet *p);
+
+// Tell the application that nobody listens on the port of an IPv4 datagram
+void icmp_port_unreachable(struct engine *e, const struct packet *p);
 
 // Answer a DHCP request, returns false when the datagram should be forwarded instead
 bool dhcp_input(struct engine *e, const struct flow_key *key, const uint8_t *data, size_t len);

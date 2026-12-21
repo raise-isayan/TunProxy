@@ -65,6 +65,18 @@
         android:visibility="gone" />
 
     <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="@string/dns_resolution"
+        android:textSize="12sp" />
+
+    <Spinner
+        android:id="@+id/spinner_dns_resolution"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content" />
+
+    <TextView
         android:id="@+id/text_error"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

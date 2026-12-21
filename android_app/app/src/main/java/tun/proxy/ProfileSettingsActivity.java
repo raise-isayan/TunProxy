@@ -149,6 +149,7 @@ public class ProfileSettingsActivity extends AppCompatActivity {
         Spinner spinnerAuthMethod = dialogView.findViewById(R.id.spinner_auth_method);
         EditText editUsername = dialogView.findViewById(R.id.edit_username);
         EditText editPassword = dialogView.findViewById(R.id.edit_password);
+        Spinner spinnerDnsResolution = dialogView.findViewById(R.id.spinner_dns_resolution);
         TextView textError = dialogView.findViewById(R.id.text_error);
 
         ArrayAdapter<CharSequence> typeAdapter = ArrayAdapter.createFromResource(this,
@@ -160,6 +161,12 @@ public class ProfileSettingsActivity extends AppCompatActivity {
                 R.array.auth_methods, R.layout.spinner_item);
         authAdapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
         spinnerAuthMethod.setAdapter(authAdapter);
+
+        ArrayAdapter<CharSequence> dnsAdapter = ArrayAdapter.createFromResource(this,
+                R.array.dns_resolutions, R.layout.spinner_item);
+        dnsAdapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
+        spinnerDnsResolution.setAdapter(dnsAdapter);
+        spinnerDnsResolution.setSelection(MyApplication.DnsResolution.DEFAULT.ordinal());
 
         Runnable updateAuthViews = () -> {
             MyApplication.ProxyType type = MyApplication.ProxyType.values()[spinnerType.getSelectedItemPosition()];
@@ -193,6 +200,7 @@ public class ProfileSettingsActivity extends AppCompatActivity {
             spinnerAuthMethod.setSelection(profile.getAuthMethod().ordinal());
             editUsername.setText(profile.getUsername());
             editPassword.setText(profile.getPassword());
+            spinnerDnsResolution.setSelection(profile.getDnsResolution().ordinal());
         }
 
         AlertDialog dialog = new AlertDialog.Builder(this)
@@ -248,8 +256,9 @@ public class ProfileSettingsActivity extends AppCompatActivity {
                     return;
                 }
                 MyApplication.ProxyType type = MyApplication.ProxyType.values()[spinnerType.getSelectedItemPosition()];
+                MyApplication.DnsResolution dnsResolution = MyApplication.DnsResolution.values()[spinnerDnsResolution.getSelectedItemPosition()];
                 if (profile == null) {
-                    profileList.add(new ProfileItem(name, host, port, type, authMethod, username, password));
+                    profileList.add(new ProfileItem(name, host, port, type, authMethod, username, password, dnsResolution));
                 } else {
                     profile.setName(name);
                     profile.setHost(host);
@@ -258,6 +267,7 @@ public class ProfileSettingsActivity extends AppCompatActivity {
                     profile.setAuthMethod(authMethod);
                     profile.setUsername(username);
                     profile.setPassword(password);
+                    profile.setDnsResolution(dnsResolution);
                 }
                 MyApplication.getInstance().storeProfiles(profileList);
                 adapter.notifyDataSetChanged();

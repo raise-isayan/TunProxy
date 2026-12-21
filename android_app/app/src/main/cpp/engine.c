@@ -279,8 +279,9 @@ struct engine *engine_create(const struct engine_config *config) {
     e->next_deadline = NO_DEADLINE;
     e->epoll = epoll_create1(EPOLL_CLOEXEC);
     e->stop_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    e->fake_dns = config->proxy_dns ? fake_dns_create() : NULL;
     int flags = fcntl(config->tun, F_GETFL);
-    if (e->epoll < 0 || e->stop_event < 0 || flags < 0 ||
+    if ((config->proxy_dns && e->fake_dns == NULL) || e->epoll < 0 || e->stop_event < 0 || flags < 0 ||
         fcntl(config->tun, F_SETFL, flags | O_NONBLOCK) != 0 ||
         !watch(e, e->stop_event, &e->stop_event) || !watch(e, config->tun, &e->config.tun)) {
         LOGE("Engine setup: %s", strerror(errno));
@@ -345,5 +346,6 @@ void engine_destroy(struct engine *e) {
     if (e->stop_event >= 0) {
         close(e->stop_event);
     }
+    fake_dns_destroy(e->fake_dns);
     free(e);
 }

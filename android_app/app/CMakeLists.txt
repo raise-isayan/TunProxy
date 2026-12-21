@@ -6,6 +6,7 @@ add_library(tun2http SHARED
         src/main/cpp/bytebuf.c
         src/main/cpp/dhcp.c
         src/main/cpp/engine.c
+        src/main/cpp/fake_dns.c
         src/main/cpp/http_request.c
         src/main/cpp/icmp.c
         src/main/cpp/jni_bridge.c

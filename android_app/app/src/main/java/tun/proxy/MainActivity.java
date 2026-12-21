@@ -52,6 +52,7 @@ public class MainActivity extends AppCompatActivity {
     Spinner authMethodSpinner;
     EditText usernameEditText;
     EditText passwordEditText;
+    Spinner dnsResolutionSpinner;
     Spinner profileSpinner;
     private List<ProfileItem> profileList;
     private int lastProfilePosition = 0;
@@ -99,6 +100,7 @@ public class MainActivity extends AppCompatActivity {
         authMethodSpinner = findViewById(R.id.auth_method);
         usernameEditText = findViewById(R.id.username);
         passwordEditText = findViewById(R.id.password);
+        dnsResolutionSpinner = findViewById(R.id.dns_resolution);
         profileSpinner = findViewById(R.id.spinner_profile);
 
         ArrayAdapter<CharSequence> adapter = ArrayAdapter.createFromResource(this,
@@ -134,6 +136,12 @@ public class MainActivity extends AppCompatActivity {
             public void onNothingSelected(AdapterView<?> parent) {
             }
         });
+
+        ArrayAdapter<CharSequence> dnsAdapter = ArrayAdapter.createFromResource(this,
+                R.array.dns_resolutions, R.layout.spinner_item);
+        dnsAdapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
+        dnsResolutionSpinner.setAdapter(dnsAdapter);
+        dnsResolutionSpinner.setSelection(MyApplication.DnsResolution.DEFAULT.ordinal());
 
         // A recreated screen restores its input, a new one shows the settings used last
         setupProfileSpinner(savedInstanceState != null
@@ -182,6 +190,7 @@ public class MainActivity extends AppCompatActivity {
                     authMethodSpinner.setSelection(MyApplication.AuthMethod.NONE.ordinal());
                     usernameEditText.setText("");
                     passwordEditText.setText("");
+                    dnsResolutionSpinner.setSelection(MyApplication.DnsResolution.DEFAULT.ordinal());
                 } else if (position > 0) { // Not "Manual"
                     ProfileItem profile = profileList.get(position);
                     hostPortEditText.setText(HostPortPair.valueOf(profile.getHost(), profile.getPort()));
@@ -189,6 +198,7 @@ public class MainActivity extends AppCompatActivity {
                     authMethodSpinner.setSelection(profile.getAuthMethod().ordinal());
                     usernameEditText.setText(profile.getUsername());
                     passwordEditText.setText(profile.getPassword());
+                    dnsResolutionSpinner.setSelection(profile.getDnsResolution().ordinal());
                 }
                 updateAuthVisibility();
             }
@@ -295,7 +305,7 @@ public class MainActivity extends AppCompatActivity {
     // The settings can not be changed while connected
     private void showConnected(boolean connected) {
         showStartStop(connected);
-        for (View input : new View[]{hostPortEditText, proxyTypeSpinner, usernameEditText, passwordEditText, profileSpinner}) {
+        for (View input : new View[]{hostPortEditText, proxyTypeSpinner, usernameEditText, passwordEditText, dnsResolutionSpinner, profileSpinner}) {
             input.setEnabled(!connected);
         }
         authMethodSpinner.setEnabled(!connected && getSelectedProxyType().isAuthSupported());
@@ -375,6 +385,8 @@ public class MainActivity extends AppCompatActivity {
         authMethodSpinner.setSelection(authMethod.ordinal());
         usernameEditText.setText(prefs.getString(Tun2HttpVpnService.PREF_PROXY_USERNAME, ""));
         passwordEditText.setText(prefs.getString(Tun2HttpVpnService.PREF_PROXY_PASSWORD, ""));
+        String dnsResolutionName = prefs.getString(Tun2HttpVpnService.PREF_PROXY_DNS_RESOLUTION, MyApplication.DnsResolution.DEFAULT.name());
+        dnsResolutionSpinner.setSelection(MyApplication.DnsResolution.valueOf(dnsResolutionName).ordinal());
         updateAuthVisibility();
     }
 
@@ -428,6 +440,8 @@ public class MainActivity extends AppCompatActivity {
             edit.putString(Tun2HttpVpnService.PREF_PROXY_AUTH_METHOD, authMethod.name());
             edit.putString(Tun2HttpVpnService.PREF_PROXY_USERNAME, username);
             edit.putString(Tun2HttpVpnService.PREF_PROXY_PASSWORD, password);
+            edit.putString(Tun2HttpVpnService.PREF_PROXY_DNS_RESOLUTION,
+                    MyApplication.DnsResolution.values()[dnsResolutionSpinner.getSelectedItemPosition()].name());
             edit.apply();
             MyApplication.getInstance().storeSelectedProfile(profileSpinner.getSelectedItemPosition());
         } catch (NumberFormatException e) {

@@ -144,6 +144,22 @@ void udp_input(struct engine *e, struct packet *p) {
         return;
     }
 
+    if (e->fake_dns != NULL) {
+        if (p->key.dport == PORT_DNS) {
+            uint8_t *reply = engine_reply_body(e, p->key.version) + UDP_HEADER_LEN;
+            size_t reply_len = fake_dns_answer(e->fake_dns, payload, len, reply);
+            if (reply_len > 0) {
+                udp_reply(e, &p->key, reply_len);
+            }
+            return;
+        }
+        if (fake_dns_is_fake(&p->key)) {
+            // The proxy relays TCP only. The error makes applications give up QUIC at once.
+            icmp_port_unreachable(e, p);
+            return;
+        }
+    }
+
     struct udp_flow *u = (struct udp_flow *) flow_find(e, &p->key);
     if (u == NULL && (u = udp_open(e, &p->key)) == NULL) {
         return;

@@ -15,6 +15,7 @@ public class ProfileItem implements Serializable {
     private MyApplication.AuthMethod authMethod;
     private String username;
     private String password;
+    private MyApplication.DnsResolution dnsResolution;
 
     public ProfileItem(String name, String host, int port, MyApplication.ProxyType type) {
         this(name, host, port, type, MyApplication.AuthMethod.NONE, "", "");
@@ -22,12 +23,19 @@ public class ProfileItem implements Serializable {
 
     public ProfileItem(String name, String host, int port, MyApplication.ProxyType type,
                        MyApplication.AuthMethod authMethod, String username, String password) {
+        this(name, host, port, type, authMethod, username, password, MyApplication.DnsResolution.DEFAULT);
+    }
+
+    public ProfileItem(String name, String host, int port, MyApplication.ProxyType type,
+                       MyApplication.AuthMethod authMethod, String username, String password,
+                       MyApplication.DnsResolution dnsResolution) {
         this.name = name;
         this.hostPort = new HostPortPair(host, port);
         this.type = type;
         this.authMethod = authMethod;
         this.username = username;
         this.password = password;
+        this.dnsResolution = dnsResolution;
     }
 
     public String getName() {
@@ -86,6 +94,14 @@ public class ProfileItem implements Serializable {
         this.password = password;
     }
 
+    public MyApplication.DnsResolution getDnsResolution() {
+        return dnsResolution;
+    }
+
+    public void setDnsResolution(MyApplication.DnsResolution dnsResolution) {
+        this.dnsResolution = dnsResolution;
+    }
+
     /**
      * SOCKS5 (RFC 1929) limits username and password to 255 bytes
      */
@@ -102,11 +118,12 @@ public class ProfileItem implements Serializable {
         obj.put("auth", authMethod.name());
         obj.put("username", username);
         obj.put("password", password);
+        obj.put("dns", dnsResolution.name());
         return obj;
     }
 
     public static ProfileItem fromJSONObject(JSONObject obj) throws JSONException {
-        // Profiles saved before authentication support have no auth fields
+        // Profiles saved by earlier versions have no auth and dns fields
         return new ProfileItem(
                 obj.getString("name"),
                 obj.getString("host"),
@@ -114,7 +131,8 @@ public class ProfileItem implements Serializable {
                 MyApplication.ProxyType.valueOf(obj.getString("type")),
                 MyApplication.AuthMethod.valueOf(obj.optString("auth", MyApplication.AuthMethod.NONE.name())),
                 obj.optString("username", ""),
-                obj.optString("password", "")
+                obj.optString("password", ""),
+                MyApplication.DnsResolution.valueOf(obj.optString("dns", MyApplication.DnsResolution.DEFAULT.name()))
         );
     }
 
@@ -147,6 +165,10 @@ public class ProfileItem implements Serializable {
         }
 
         if (!this.username.equals(other.username) || !this.password.equals(other.password)) {
+            return false;
+        }
+
+        if (this.dnsResolution != other.dnsResolution) {
             return false;
         }
 

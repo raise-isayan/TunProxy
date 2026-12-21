@@ -91,6 +91,22 @@ public class ProfileItemTest {
         assertEquals(MyApplication.AuthMethod.NONE, item.getAuthMethod());
         assertEquals("", item.getUsername());
         assertEquals("", item.getPassword());
+        assertEquals(MyApplication.DnsResolution.CUSTOM_DNS, item.getDnsResolution());
+    }
+
+    @Test
+    public void testDnsResolutionSerialization() throws JSONException {
+        ProfileItem item = new ProfileItem("DNS Profile", "127.0.0.1", 8080, MyApplication.ProxyType.HTTP,
+                MyApplication.AuthMethod.NONE, "", "", MyApplication.DnsResolution.PROXY);
+        JSONObject json = item.toJSONObject();
+        assertEquals("PROXY", json.getString("dns"));
+
+        ProfileItem item2 = ProfileItem.fromJSONObject(json);
+        assertEquals(MyApplication.DnsResolution.PROXY, item2.getDnsResolution());
+        assertEquals(item, item2);
+
+        item2.setDnsResolution(MyApplication.DnsResolution.CUSTOM_DNS);
+        assertNotEquals(item, item2);
     }
 
     @Test

@@ -78,6 +78,13 @@
     <string name="auth_error_length">Username and password must be 255 bytes or less</string>
     <string name="profile_item_auth">%1$s (Auth)</string>
 
+    <!-- DNS Resolution -->
+    <string name="dns_resolution">DNS resolution</string>
+    <string-array name="dns_resolutions">
+        <item>Proxy</item>
+        <item>Custom DNS</item>
+    </string-array>
+
     <!-- DNS Setting -->
     <string name="dns_setting">DNS Setting</string>
     <string name="dns_use_custom">Use Custom DNS</string>

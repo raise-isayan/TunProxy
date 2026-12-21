@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <unistd.h>
@@ -359,8 +360,11 @@ static bool select_proxy_request(struct engine *e, struct tcp_flow *t) {
     struct proxy_handshake *h = &t->handshake;
     const uint8_t *data = bb_data(&t->up);
 
-    enum sni_result sni = sni_extract(data, t->up.len, h->host, sizeof(h->host));
-    if (sni == SNI_INCOMPLETE && t->up.len < HELLO_LIMIT && !t->fin_received) {
+    // The name given to the DNS resolver of the application takes precedence
+    bool named = h->host[0] != '\0';
+    char server_name[sizeof(h->host)];
+    enum sni_result sni = sni_extract(data, t->up.len, server_name, sizeof(server_name));
+    if (sni == SNI_INCOMPLETE && !named && t->up.len < HELLO_LIMIT && !t->fin_received) {
         if (t->hello_deadline == 0) {
             t->hello_deadline = e->now + HELLO_TIMEOUT_MS;
         }
@@ -369,7 +373,9 @@ static bool select_proxy_request(struct engine *e, struct tcp_flow *t) {
         }
     }
     t->hello_deadline = 0;
-    if (sni != SNI_FOUND) {
+    if (!named && sni == SNI_FOUND) {
+        memcpy(h->host, server_name, sizeof(server_name));
+    } else if (!named) {
         inet_ntop(key->version == 4 ? AF_INET : AF_INET6, key->dst, h->host, sizeof(h->host));
     }
     h->port = key->dport;
@@ -594,6 +600,14 @@ static void parse_syn_options(struct tcp_flow *t, const uint8_t *p, const uint8_
 
 static void tcp_open(struct engine *e, const struct flow_key *key, uint32_t seq, uint16_t window,
                      const uint8_t *options, const uint8_t *options_end) {
+    const char *name = NULL;
+    if (e->fake_dns != NULL && fake_dns_is_fake(key)) {
+        name = fake_dns_name(e->fake_dns, key);
+        if (name == NULL) {
+            refuse(e, key, seq, 0, FLAG_SYN, 0);
+            return;
+        }
+    }
     struct tcp_flow *t = (struct tcp_flow *) flow_create(e, key, &tcp_ops, sizeof(*t));
     if (t == NULL) {
         return; // the application tries again
@@ -603,7 +617,14 @@ static void tcp_open(struct engine *e, const struct flow_key *key, uint32_t seq,
     t->rcv_nxt = seq + 1;
     t->snd_una = t->snd_nxt = arc4random();
     t->snd_wnd = window;
-    t->via_proxy = key->dport != e->config.proxy_port && key->dport != PORT_DNS;
+    if (name != NULL) {
+        snprintf(t->handshake.host, sizeof(t->handshake.host), "%s", name);
+        t->via_proxy = true;
+    } else {
+        // DNS over TCP must not bypass the proxy when it is in charge of the names
+        t->via_proxy = key->dport != e->config.proxy_port &&
+                       (key->dport != PORT_DNS || e->fake_dns != NULL);
+    }
     if (!open_socket(e, t)) {
         tcp_abort(e, t);
         return;
